@@ -322,4 +322,6 @@ go test ./internal/e2e/       # HTTP → agent → 记忆 → 状态的完整链
 
 ---
 
-MIT License
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源。
