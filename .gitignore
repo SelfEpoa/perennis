@@ -1,0 +1,18 @@
+# 忽略
+data/
+bin/
+internal/web/webdist/*
+!internal/web/webdist/.gitkeep
+config.local.yaml
+config.yaml
+web/node_modules/
+web/dist/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.log
+
+# 构建产物
+web/tsconfig.tsbuildinfo
+*.tsbuildinfo

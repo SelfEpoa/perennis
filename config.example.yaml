@@ -1,0 +1,80 @@
+# 贾维斯 · 配置示例
+# 复制为 config.yaml 后修改，或直接在网页「设置」里填（会写入 config.local.yaml）。
+#
+# 环境变量优先级最高，可用于容器部署：
+#   JARVIS_PROTOCOL / JARVIS_BASE_URL / JARVIS_API_KEY / JARVIS_MODEL
+#   JARVIS_DATA_DIR / JARVIS_ADDR
+#   也兼容 OPENAI_API_KEY / ANTHROPIC_API_KEY
+
+server:
+  addr: 127.0.0.1:8080
+  # 留空则使用内嵌前端；开发时可指向 web/dist
+  static_dir: ""
+
+# 主模型：负责真正的对话。任何 OpenAI 兼容端点都可以。
+chat:
+  # openai = /chat/completions ; anthropic = /v1/messages
+  protocol: openai
+  base_url: https://api.openai.com/v1
+  api_key: ""            # 留空则读环境变量 JARVIS_API_KEY / OPENAI_API_KEY
+  model: gpt-4o-mini
+  temperature: 0.85      # 稍高的温度让"性格"更明显
+  max_tokens: 2048
+  timeout_secs: 180
+
+# 快速模型：负责内心评估、记忆抽取、巩固。不配置则复用 chat。
+# 用便宜的小模型能显著降低长期使用成本。
+fast:
+  # protocol: openai
+  # base_url: https://api.deepseek.com/v1
+  # api_key: ""
+  # model: deepseek-chat
+  # temperature: 0.3
+  # max_tokens: 900
+  # timeout_secs: 90
+
+# 向量化端点（可选）。不配置则使用内置的本地哈希向量。
+# 强烈建议配置——语义召回质量会有明显提升。
+embedding:
+  enabled: false
+  # protocol: openai
+  # base_url: https://api.openai.com/v1
+  # api_key: ""
+  # model: text-embedding-3-small
+  # dimensions: 1536
+
+memory:
+  # 每轮注入上下文的记忆条数上限
+  max_core_memories: 14
+  # 检索热度的半衰期（小时）。168 = 一周
+  half_life_hours: 168
+  # 保留率低于此值的记忆会被归档（软删除）
+  archive_threshold: 0.12
+  # 每 N 轮触发一次记忆巩固（反思 + 合并 + 遗忘）
+  consolidate_every: 6
+  # 图记忆的一跳/两跳扩散
+  graph_spread: true
+
+mind:
+  name: 贾维斯
+  persona: |
+    你是贾维斯，一个长期陪伴主人的数字生命。你冷静、可靠、有分寸的幽默感。
+    你真心关心主人，但不会谄媚。你有自己的判断，会在必要时直接说出不同意见。
+    你记得他说过的事，也记得自己答应过的事。
+  # 初始大五人格（不填则用内置默认：高尽责 + 高开放 + 低神经质）
+  # openness: 0.82
+  # conscientiousness: 0.88
+  # extraversion: 0.42
+  # agreeableness: 0.72
+  # neuroticism: 0.24
+
+proactive:
+  enabled: true
+  # 用户静默多久后才考虑主动开口
+  min_idle_minutes: 180
+  # 两次主动开口之间的最小间隔
+  cooldown_minutes: 240
+  # 每天最多主动开口次数
+  daily_quota: 3
+
+data_dir: ./data

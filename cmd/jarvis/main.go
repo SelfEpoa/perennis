@@ -1,0 +1,137 @@
+// Command jarvis 启动数字人 Agent 服务。
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/jarvis-agent/jarvis/internal/agent"
+	"github.com/jarvis-agent/jarvis/internal/config"
+	"github.com/jarvis-agent/jarvis/internal/llm"
+	"github.com/jarvis-agent/jarvis/internal/memory"
+	"github.com/jarvis-agent/jarvis/internal/mind"
+	"github.com/jarvis-agent/jarvis/internal/server"
+	"github.com/jarvis-agent/jarvis/internal/store"
+	"github.com/jarvis-agent/jarvis/internal/web"
+)
+
+func main() {
+	var (
+		cfgPath = flag.String("config", "config.yaml", "配置文件路径")
+		addr    = flag.String("addr", "", "监听地址，覆盖配置")
+		dev     = flag.String("static", "", "静态资源目录（开发模式）")
+	)
+	flag.Parse()
+
+	log.SetFlags(log.Ltime)
+	log.SetPrefix("[jarvis] ")
+
+	cfg := loadConfig(*cfgPath)
+	if *addr != "" {
+		cfg.Server.Addr = *addr
+	}
+	if *dev != "" {
+		cfg.Server.StaticDir = *dev
+	}
+
+	fmt.Printf(`
+   ╭──────────────────────────────────────╮
+   │   %s · 有记忆的数字生命              │
+   ╰──────────────────────────────────────╯
+`, cfg.Mind.Name)
+	fmt.Printf("  模型    : %s (%s)\n", cfg.Chat.Model, cfg.Chat.Protocol)
+	fmt.Printf("  地址    : %s\n", cfg.Chat.BaseURL)
+	fmt.Printf("  数据    : %s\n", cfg.DataDir)
+	fmt.Printf("  监听    : http://%s\n", cfg.Server.Addr)
+	if cfg.Chat.APIKey == "" {
+		fmt.Printf("  ⚠  还没有配置 API Key，可在界面「设置」里填写\n")
+	}
+	fmt.Println()
+
+	db, err := store.Open(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("打开数据库失败: %v", err)
+	}
+	defer db.Close()
+
+	embedder := llm.NewEmbeddingClient(cfg.Embedding)
+	if embedder == nil {
+		log.Printf("未配置 embedding 接口，使用本地哈希向量（可用，但语义召回较弱）")
+	} else {
+		log.Printf("向量模型: %s", embedder.Name())
+	}
+
+	memEngine, err := memory.NewEngine(db, embedder, memory.Config{
+		MaxCore:            cfg.Memory.MaxCoreMemories,
+		HalfLifeHours:      cfg.Memory.HalfLifeHours,
+		ArchiveBelow:       cfg.Memory.ArchiveThreshold,
+		DisableGraphSpread: !cfg.Memory.GraphSpread,
+	})
+	if err != nil {
+		log.Fatalf("初始化记忆系统失败: %v", err)
+	}
+	log.Printf("记忆库已加载: %d 条索引", memEngine.StatsCount())
+
+	mindRepo := mind.NewRepo(db)
+	if st, err := mindRepo.Load(context.Background()); err == nil {
+		log.Printf("内在状态: %s / %s", st.TrustTier(), st.MoodLabel())
+	}
+
+	hub := server.NewHub()
+	ag := agent.New(cfg, db, memEngine, mindRepo)
+	ag.SetEmitter(hub.Emit)
+
+	scheduler := agent.NewScheduler(cfg, ag, db, memEngine, mindRepo)
+	scheduler.Start()
+	defer scheduler.Stop()
+
+	srv := server.New(cfg, db, memEngine, mindRepo, ag, scheduler, hub, web.Assets())
+	httpServer := &http.Server{
+		Addr:              cfg.Server.Addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	go func() {
+		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("服务启动失败: %v", err)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+	log.Println("正在关闭…")
+}
+
+// loadConfig 依次尝试：显式路径 → config.yaml → config.local.yaml → 默认值。
+func loadConfig(path string) *config.Config {
+	candidates := []string{path}
+	if path == "config.yaml" {
+		candidates = append(candidates, "config.local.yaml")
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		cfg, err := config.Load(p)
+		if err != nil {
+			log.Fatalf("读取 %s 失败: %v", p, err)
+		}
+		log.Printf("已加载配置: %s", p)
+		return cfg
+	}
+	cfg, err := config.Load("")
+	if err != nil {
+		log.Fatalf("初始化默认配置失败: %v", err)
+	}
+	return cfg
+}
