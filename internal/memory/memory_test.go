@@ -387,3 +387,88 @@ func TestRebuildLinksIsIdempotent(t *testing.T) {
 		t.Errorf("补建后链接反而变少了：%d → %d", before, mid)
 	}
 }
+
+// 关系图只渲染「两个端点都在 entities 表里」的边，所以 AddEdge 必须自己
+// 补端点。否则模型抽出的三元组里只要有名字从未作为实体被提及，
+// 那条边就永远只存在于表里、界面上看不到（真实库：edges 99、显示 96）。
+func TestAddEdgeCreatesMissingEndpoints(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+
+	m, err := e.Remember(ctx, RememberInput{
+		Kind: KindSemantic, Content: "用户提到最近情绪低落，来源是一次项目上线失败",
+		Importance: 0.6, Entities: []string{"用户"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// dst「情绪低落事件」是模型现编的名字，从未出现在 entities 里。
+	if err := e.AddEdge(ctx, "用户", "经历", "情绪低落事件", m.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	has := func(name string) bool {
+		var n int
+		_ = e.db.SQL().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM entities WHERE name = ?`, name).Scan(&n)
+		return n == 1
+	}
+	if !has("用户") || !has("情绪低落事件") {
+		t.Fatalf("AddEdge 未补齐端点：用户=%v 情绪低落事件=%v", has("用户"), has("情绪低落事件"))
+	}
+
+	// 端点补进来之后，GraphData 必须能渲染这条边。
+	g, err := e.GraphData(ctx, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ed := range g.Edges {
+		if ed.Source == "用户" && ed.Target == "情绪低落事件" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("GraphData 丢了边：nodes=%d edges=%d", len(g.Nodes), len(g.Edges))
+	}
+
+	// 端点是以 mentions=0 插入的：它不是「被提及」的实体，不该虚增提及次数。
+	var mentions int
+	_ = e.db.SQL().QueryRowContext(ctx,
+		`SELECT mentions FROM entities WHERE name = '情绪低落事件'`).Scan(&mentions)
+	if mentions != 0 {
+		t.Fatalf("端点实体的 mentions 应为 0，实际 %d", mentions)
+	}
+}
+
+// RepairEdgeEntities 补历史数据，且只能补一次。
+func TestRepairEdgeEntitiesIsIdempotent(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+	if err := e.AddEdge(ctx, "甲", "认识", "乙", "m1"); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟历史数据：把端点从实体表里删掉（老版本的库就是这样）。
+	if _, err := e.db.SQL().ExecContext(ctx,
+		`DELETE FROM entities WHERE name IN ('甲','乙')`); err != nil {
+		t.Fatal(err)
+	}
+	n, err := e.RepairEdgeEntities(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("应补回 2 个端点，实际 %d", n)
+	}
+	again, err := e.RepairEdgeEntities(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != 0 {
+		t.Fatalf("第二次应返回 0（kv 标记幂等），实际 %d", again)
+	}
+	g, _ := e.GraphData(ctx, 200)
+	if len(g.Edges) != 1 {
+		t.Fatalf("修完之后关系图应有 1 条边，实际 %d", len(g.Edges))
+	}
+}

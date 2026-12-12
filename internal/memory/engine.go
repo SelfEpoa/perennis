@@ -332,16 +332,42 @@ func (e *Engine) upsertEntities(ctx context.Context, names []string) {
 }
 
 // AddEdge 写入三元组（幂等累加权重）。
+//
+// 写入前先把两个端点补进 entities。不补的话关系图会丢边：GraphData 只渲染
+// 两个端点都在实体表里的边（否则画不出节点），模型在抽取三元组时写下的
+// 端点若从未作为独立实体被提及过，那条边就永远只存在于表里、界面上看不到。
+// 真实库里就撞到过：edges 99 条，关系图只显示 96 条。
 func (e *Engine) AddEdge(ctx context.Context, src, rel, dst, sourceID string) error {
 	if src == "" || rel == "" || dst == "" {
 		return nil
 	}
+	e.ensureEntities(ctx, src, dst)
 	_, err := e.db.SQL().ExecContext(ctx, `
 		INSERT INTO edges(id, src, rel, dst, weight, source_id, created_at)
 		VALUES(?,?,?,?,1,?,?)
 		ON CONFLICT(src, rel, dst) DO UPDATE SET weight = weight + 1`,
 		uuid.NewString(), src, rel, dst, sourceID, store.Now())
 	return err
+}
+
+// ensureEntities 保证给定名字在 entities 表里存在。
+//
+// 用 mentions=0 插入：这两个名字这次并没有被「提及」进正文，
+// 只是作为一条关系的端点出现。给 1 会让节点半径虚胖，也会让
+// 「提及次数」这个统计口径失真。已存在时只更新 last_seen。
+func (e *Engine) ensureEntities(ctx context.Context, names ...string) {
+	now := store.Now()
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		_, _ = e.db.SQL().ExecContext(ctx, `
+			INSERT INTO entities(name, kind, mentions, first_seen, last_seen)
+			VALUES(?, 'thing', 0, ?, ?)
+			ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen`,
+			n, now, now)
+	}
 }
 
 // linkRelated 在后台为新记忆找最近邻并建链（Zettelkasten 式）。
@@ -482,6 +508,49 @@ func (e *Engine) RebuildLinks(ctx context.Context) (int, error) {
 		return added, err
 	}
 	return added, nil
+}
+
+// repairEdgeKey 是「已把孤立边的端点补进实体表」的幂等标记。
+const repairEdgeKey = "repair_edge_entities_v1"
+
+// RepairEdgeEntities 把只存在于 edges 表、却不在 entities 表里的端点补上。
+//
+// 历史原因：AddEdge 早期不维护端点，模型展开的三元组里如果有从未单独
+// 作为实体被提及的名字（如「情绪低落事件」），这条边就会在 GraphData
+// 里因为「端点找不到节点」被静默跳过——库里有 99 条边，界面只显示 96 条。
+//
+// 幂等：kv 标记只跑一次；返回本次补了多少行。
+func (e *Engine) RepairEdgeEntities(ctx context.Context) (int, error) {
+	if v, ok, err := e.db.GetKV(ctx, repairEdgeKey); err != nil {
+		return 0, err
+	} else if ok && v == "done" {
+		return 0, nil
+	}
+
+	rows, err := e.db.SQL().QueryContext(ctx, `
+		SELECT DISTINCT e.src FROM edges e
+		LEFT JOIN entities n ON n.name = e.src WHERE n.name IS NULL
+		UNION
+		SELECT DISTINCT e.dst FROM edges e
+		LEFT JOIN entities n ON n.name = e.dst WHERE n.name IS NULL`)
+	if err != nil {
+		return 0, err
+	}
+	var missing []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err == nil && strings.TrimSpace(n) != "" {
+			missing = append(missing, n)
+		}
+	}
+	rows.Close()
+	if len(missing) > 0 {
+		e.ensureEntities(ctx, missing...)
+	}
+	if err := e.db.SetKV(ctx, repairEdgeKey, "done"); err != nil {
+		return len(missing), err
+	}
+	return len(missing), nil
 }
 
 func (e *Engine) Get(ctx context.Context, id string) (*Memory, error) {

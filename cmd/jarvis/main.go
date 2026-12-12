@@ -89,6 +89,15 @@ func main() {
 		log.Printf("已补建 %d 条记忆链接", n)
 	}
 
+	// 另一个历史遗留：AddEdge 早期不维护端点实体，于是有边的端点根本没进
+	// entities 表，GraphData 只能静默跳过它们（库里有 99 条边、界面只显示 96 条）。
+	// 新写入已在 AddEdge 里保证，这里补历史的。
+	if n, err := memEngine.RepairEdgeEntities(context.Background()); err != nil {
+		log.Printf("修复关系图端点失败（不影响启动）：%v", err)
+	} else if n > 0 {
+		log.Printf("已补齐 %d 个关系图端点实体", n)
+	}
+
 	mindRepo := mind.NewRepo(db)
 	if st, err := mindRepo.Load(context.Background()); err == nil {
 		log.Printf("内在状态: %s / %s", st.TrustTier(), st.MoodLabel())
