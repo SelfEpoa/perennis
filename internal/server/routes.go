@@ -1028,14 +1028,20 @@ func reasoningLevels() []map[string]string {
 	return out
 }
 
+// maskKey 只暴露末尾 4 位。
+//
+// 不能保留前缀：形如 sk-ant-、sk-proj- 的 Key 前几位就带着厂商与用途信息，
+// 截图进 README、日志被贴到 issue 里的时候，前缀足够拼出“这个人在用哪家的什么 Key”。
+// 尾巴 4 位只用于让用户确认“换没换”，泄漏了也无法复原完整凭据。
 func maskKey(k string) string {
 	if k == "" {
 		return ""
 	}
-	if len(k) <= 10 {
-		return strings.Repeat("•", len(k))
+	r := []rune(k)
+	if len(r) <= 4 {
+		return strings.Repeat("•", len(r))
 	}
-	return k[:5] + strings.Repeat("•", 8) + k[len(k)-4:]
+	return strings.Repeat("•", 8) + string(r[len(r)-4:])
 }
 
 func mustJSON(v any) json.RawMessage {
