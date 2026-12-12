@@ -74,8 +74,8 @@ JSON 抽取全部手写，**没有引入任何 NLP / 向量 / 检索库**。
 | 图标 | `@ant-design/icons` | 5.5 | — |
 | Markdown | `react-markdown` + `remark-gfm` | 9.1 / 4.0 | 助手正文渲染，支持表格（横向滚动）、代码块（语言标签 + 复制） |
 | 时间 | `dayjs` | 1.11 | 相对时间显示 |
-| 样式 | 手写 CSS + CSS 变量 | — | `styles.css` 单文件 2401 行；**未用** Tailwind / CSS-in-JS |
-| 图表 | 手写 SVG | — | 遗忘曲线（`MindPanel`）、记忆关系图（`MemoryPanel`），配合 `ResizeObserver` 按 CSS 像素绘制 |
+| 样式 | 手写 CSS + CSS 变量 | — | `styles.css` 单文件 3286 行；**未用** Tailwind / CSS-in-JS |
+| 图表 | 手写 SVG | — | 遗忘曲线（`MindPanel`）、记忆关系图（`MemoryPanel`，可缩放/平移，见 §4.9），配合 `ResizeObserver` 按 CSS 像素绘制 |
 
 前端自研的两个关键点：
 
@@ -94,7 +94,8 @@ JSON 抽取全部手写，**没有引入任何 NLP / 向量 / 检索库**。
 | 交叉编译 | `make build-all` | linux/darwin/windows × amd64/arm64，全部 `CGO_ENABLED=0` |
 | 版本控制 | 未 `git init` | 项目目录尚未纳入 git |
 
-产物尺寸：二进制 17.1 MB，其中内嵌前端 1.1 MB（JS 1.0 MB / gzip 336 KB + CSS 32 KB）。
+产物尺寸：二进制 19.5 MB，其中内嵌前端 2.0 MB（首屏 JS 1.21 MB / gzip 387 KB +
+按需 chunk 308 KB + xlsx 500 KB + CSS 47 KB / gzip 11 KB）。
 
 ---
 
@@ -183,7 +184,11 @@ cmd → server → agent → {mind, memory, llm, store}
 - 兼容两种推理字段 `reasoning_content` 与 `reasoning`（不同厂商命名不一）；
 - **兼容忽略 `stream=true`、直接返回整包 JSON 的端点**——按 `Content-Type` 判断后走非流式分支；
 - 工具调用参数是跨 chunk 的增量字符串，按 `index` 归并到同一个块再拼接；
-- 5xx/429 重试 3 次，退避 `attempt² × 800ms`；4xx 立即失败不重试。
+- 重试：`1 + max_retries` 次、固定间隔（0 就不睡）、4xx 不重试；
+  **ctx 是硬边界**（`http.NewRequestWithContext` + 每次尝试前查 `ctx.Err()`），
+  用户点停止或超时立刻收手，而不是把 200 次重试跑完；
+- 失败时保留已经流出的正文并追加中断说明，落库用 `context.WithoutCancel`，
+  避免「跑很久之后回复消失」。下文 §7.4–§7.6 有这个缺陷的完整拆解。
 
 ### 4.3 记忆检索流水线（`memory.Retrieve`）
 
@@ -258,6 +263,114 @@ S = 2.3·e^{3.6·importance} + 2.5·access_count + 6·emotional   （pinned 加 
 **关键**：巩固产出的洞察**不写** `session.summary`。把「关于这个人的规律」
 当成「刚才说过的话」喂给主模型，会让它误以为那是对话内容。
 
+### 4.8 bash 工具与平台 shell 目录（`internal/shell`）
+
+模型要能真干活，就得能真跑命令；而「在用户自己的命令行里跑一条命令」这件事
+在不同系统上差别很大（参考 pi-desktop 的 `host-core/src/tools/shell.rs`）：
+
+| 平台 | 降级链 | 调用形式 |
+|---|---|---|
+| Windows | `pwsh7` → `powershell 5.1` → `cmd` → `Git Bash` | PowerShell 走固定非交互脚本；cmd 走 `/D /Q /S /C` + `chcp 65001` |
+| macOS / Linux | `ash` → `bash` → `zsh` → `sh` | `-lc`（登录 shell，带上用户的 rc 与 PATH） |
+
+四条硬约束：
+
+1. **只接受稳定 id，不接受任意可执行文件路径**——否则等于把「跑我指定的程序」
+   变成「跑任意程序」，绕过所有权限假设；
+2. **每次执行前重探**：用户可能刚装完 pwsh，而进程已经跑了一小时，
+   缓存路径必然过期；
+3. **Unix 要注入用户登录 shell 的 PATH**：进程自己的 PATH 常常是 systemd / IDE
+   给的短版本，nvm / homebrew / conda 装的命令全都找不到（`mergedEnv` 必须真的写
+   `PATH=<login PATH>`，只探测不注入等于没做）；
+4. **超时杀整棵进程树**：独立进程组 + 自定义 `cmd.Cancel` + `killTree`。
+   只杀直接子进程会让 `Wait` 一直卡住（孙子进程还握着管道）。
+
+长输出超限时，完整内容落盘到 `<data_dir>/bash-out/`，返回里给出路径与全量字节数，
+模型可以再用 bash 去 grep 那个文件——比截断后自己也看不见中间那段好得多。
+
+结果落库位置：工具调用与结果进 `messages.tools_json`（前端读 `tools[]`），
+和正文 `content` / 附件 `attachments_json` 是三个不同的槽；`blocks` 是喂模型时的视图，
+不是存储格式。断言写错槽位会一直表现为「工具跑了但结果看不到」。
+
+### 4.9 记忆关系图：缩放与自适应
+
+48 个实体、64 条关系的图塞进 1066×608 的视口，必然显得挤。要同时解决两件事：
+**能缩放**（看全局 ↔ 看某一项），以及 **fit 的测量口径要正确**。
+
+fit 原来只按节点圆点的 bbox 算可用空间。可名字画在圆点下方、明显比圆点宽，
+于是「圆点刚好填满」而左右两侧的名字被视口边缘切掉；缩到 60% 时底部一排名字
+也一起被裁。现在的 `measure(k)` 把**标签的屏幕宽度**算进 bbox（CJK ≈ 1em、
+西文 ≈ 0.55em），并且因为字号是 `10/k`（屏幕尺寸恒定），留白按屏幕像素给
+（`padTop 46 / padBottom 34 / padX 26`），迭代两次收敛 k。
+
+交互：滚轮/捏合以鼠标为锚点缩放（锚点世界坐标必须不动）、工具条
+「缩小/放大/适配/1:1/对数滑杆/百分比/展开」、键盘 `+ - 0 1` 与方向键平移、
+双击空白适配、双击节点放大到中心。拉远只画骨架标签（mentions 门槛 + 屏幕空间
+碰撞剔除），放大后名字与关系标签自然浮出来。
+
+CDP 实测（1500×980，视口 1066×608）：自适应 k=0.57~0.61、fillH 91~98%、
+越界 0；滑杆拖到 2× → k=1.973（目标 2.01），拖到 0% → 0.12、100% → 6.00；
+滚轮放大到 2.5× 后锚点漂移 0.36px / 1.39px。
+
+**绘制必须分三层**：全部线 → 节点圆点 → 全部文字。早期版本每条边把自己的
+`<line>` 和 `<text>` 画在同一个 `<g>` 里，SVG 按 DOM 顺序绘制，于是后面的线
+直接划在已画好的文字上——实测单个标签最多被 26 条线横穿，字被切成碎片。
+文字层用 `stroke` + `paint-order="stroke"` 做底色描边（跟着字形轮廓，
+不挡邻居），并且同一对节点之间的多条关系（`用户→贾维斯` 有 9 条）沿边分散
++ 法向错开 + 放置时碰撞消解，把标签位置算好后交给渲染层直接用。
+18 个「视口 × 缩放」组合实测文字重叠从 1~15 处降到 **0**（详见 DEVLOG）。
+
+### 4.10 两个模型端点：Chat 与 Fast
+
+| 端点 | 职责 | 配置段 |
+|---|---|---|
+| `chat` | 跟用户说话、工具循环 | `chat:` |
+| `fast` | 内心评估、记忆编码、会话摘要 | `fast:` |
+
+两者是**可以完全独立的端点**：各自的协议、地址、API Key、模型、推理级别、
+思考三旋钮、最大输出、模态。最常见的配法是「贵的大模型对话 + 便宜的小模型做后台」，
+两家的 Key 往往还不是同一个。
+
+`fast.follow_chat: true`（默认，也是老配置的兼容行为）时严格跟随：
+`syncFast` 里整体 `c.Fast = c.Chat`，**只**把温度 / 最大输出 / 超时三个
+「辅助请求该有多轻」的值保留回 Fast。早期版本还保留了 Fast 上残留的推理旋钮，
+于是界面写着「使用主模型」、实际发出去的却是上一次独立配置留下的 `low`，
+用户在界面上根本看不到（详见 DEVLOG「跟随就是严格跟随」）。
+
+设置页是两列：左 chat、右 fast，右上角一个「使用主模型 / 独立配置」开关。
+跟随开关**必须和两列所有字段在同一个 `Form` 里**，否则点了不提交（§7.6）。
+推理控件的形状由**该列自己的协议**决定：OpenAI 只有「推理级别」，
+Anthropic 有三个旋钮（思考模式 / 思考深度 / 思考预算）。
+
+### 4.11 主动分享与文档预览
+
+`share` 工具让贾维斯把资源**交给**用户（与用户给它的 `Attach` 正好反向）：
+成功后产出一份卡片数据随消息落库，前端渲染成图片/音频/视频/网页/文件卡片。
+
+预览分三条路径，全部在浏览器里完成，文件不出本机：
+
+| 类型 | 解析 | 渲染 |
+|---|---|---|
+| PDF / 图片 / 音视频 | 浏览器原生 | `<iframe>` / `<img>` / `<audio>` / `<video>` |
+| xlsx / xls / ods | SheetJS（动态 import） | 表格（行号 + 粘性表头） |
+| csv / tsv / 分隔文本 | 自写 RFC4180 解析 | 表格（自动识别 `,` `\t` `;` `\|`） |
+| docx | mammoth（动态 import） | sandbox iframe |
+| json / 代码 / markdown / 文本 | 各自渲染器 | 格式化 / 行号 / GFM |
+| html | — | **空源** sandbox iframe（不给 same-origin/scripts） |
+
+**缩放只作用于内容层**：容器固定 100% 宽，用 CSS `zoom`（参与布局，
+放大后由外层 `overflow:auto` 出滚动条）。早期给 iframe 设 `width:150%`，
+内容比弹窗宽 565px 被直接裁掉——这是用户报的「预览右边没了」的根因。
+
+**预览格式可以由模型指定**：`share.preview`（`table/csv/tsv/json/text/code/
+markdown/html/pdf/docx/image/audio/video`）。扩展名与 MIME 经常骗人
+（.xls 其实是 HTML 表、.txt 是分号 CSV、.log 是 JSON），读过内容的一方更清楚。
+前端优先用它，其次扩展名/MIME，最后加载后嗅探；不认识的取值直接丢弃。
+前后端清单一致性由 `TestSharePreviewFormatListMatchesFrontend` 交叉校验。
+
+mammoth / xlsx / react-markdown 都是动态 `import()`：首屏 1.21MB（gzip 387KB），
+xlsx 拆成独立 chunk（500KB / gzip 162KB），只在真预览表格时下载。
+
 ---
 
 ## 5. 数据层
@@ -277,7 +390,7 @@ DSN 参数：`busy_timeout=10000` / `journal_mode=WAL` / `synchronous=NORMAL` / 
 | 表 | 作用 | 关键字段 |
 |---|---|---|
 | `sessions` | 会话 | `summary` 滚动摘要、`message_count` |
-| `messages` | 消息 | `thought`（内心独白）、`tools_json`、`mood_json`、`seq`、`tokens_in/out`、`proactive` |
+| `messages` | 消息 | `thought`（内心独白）、`tools_json`、`attachments_json`、`shares_json`（含模型指定的 `preview`）、`mood_json`、`seq`、`tokens_in/out`、`proactive` |
 | `memories` | 长期记忆 | `kind`、`importance`、`emotional`、`access_count`、`pinned`、`archived`、`embedding` |
 | `memory_links` | 记忆间共现链接 | `(a,b)` 主键 + `weight` |
 | `entities` | 实体表 | `name` 主键、`kind`、`mentions` |
@@ -297,13 +410,16 @@ DSN 参数：`busy_timeout=10000` / `journal_mode=WAL` / `synchronous=NORMAL` / 
 
 ### 6.1 HTTP API
 
-26 个端点，全部在 `internal/server/routes.go` 注册（Go 1.22+ 方法+路径模式）：
+31 个端点，全部在 `internal/server/routes.go` 注册（Go 1.22+ 方法+路径模式）：
 
 ```
 GET    /api/health
 GET/PUT /api/config              POST /api/config/test
+GET/POST /api/models             远端模型列表（target=chat|fast，支持临时覆盖地址/Key）
 GET/POST /api/sessions           GET/PATCH/DELETE /api/sessions/{id}
 POST   /api/chat                 字段名是 message（不是 content）
+GET    /api/live                 进行中一轮的快照（刷新/切会话时恢复流式界面）
+POST   /api/uploads              GET /api/uploads/{name}   附件落盘与回源
 GET/PUT /api/mind                GET /api/mind/history
 GET/POST /api/memories           PATCH/DELETE /api/memories/{id}
 GET    /api/memories/{search,stats,decay,graph,export}
@@ -383,11 +499,38 @@ Go 的 nil slice 序列化成 JSON `null`，前端对 `null` 做 `.length`/`.map
 React 卸载整棵树 → 黑屏。修法：API 层所有列表强制返回 `[]`，前端一律 `?? []`，
 并加 `ErrorBoundary` 兜底。
 
+### 7.4 一轮跑到很久之后「回复整体消失」
+
+三个 bug 叠加，任何一个都能单独造成这个现象：
+
+1. **落库用了已取消的 ctx**：超时/点停止后 `AppendMessage(ctx, …)` 必然返回
+   `context canceled`，整轮白跑。改用 `context.WithoutCancel(ctx)`——
+   超时恰是最需要把「跑到哪了」写下来的时刻；
+2. **失败分支丢掉已流出的正文**：原代码用错误话术整条替换 `content`，
+   模型已经说出的那半句当场蒸发。改为保留已产出部分 + 追加中断说明；
+3. **重试不以 ctx 为边界**：`1+max_retries`（用户配了 200）乘以长超时，
+   看起来就是「永远在跑」。每次尝试前查 `ctx.Err()`，退避等待也 select 到
+   `ctx.Done()`，并保留 4xx 不重试。
+
+### 7.5 `panic: close of closed channel`
+
+保存设置 `Stop()` 一次、进程退出 `main` 又 `Stop()` 一次，同一个 `stop` channel
+被 close 两遍 → panic 直接打死进程。修法：`stopOnce sync.Once` +
+`started atomic.Bool`（后者防重复 `Start` 泄漏永不退出的 goroutine）。
+
+### 7.6 设置页两列布局：跟随开关没进 Form
+
+开关被放在 `<Form>` 外（只是视觉上在列头），点击后 `aria-checked` 与文案都变，
+但提交的 patch 里没有 `fast_follow_chat`——`Form.Item` 不在 `Form` 上下文里，
+值从没进 form store。修法：两列 + 列头开关共用一个 `Form` 实例，
+`Form.Item name="fast_follow_chat" valuePropName="checked" noStyle` 嵌进列头。
+
 ---
 
 ## 8. 测试
 
-80 个测试函数（config 8 / e2e 11 / memory 13 / llm 10 / mind 11 / store 9 / agent 18），分层：
+147 个测试函数（agent 44 / llm 23 / shell 19 / memory 13 / e2e 12 / mind 11 /
+config 10 / store 9），分层：
 
 | 层 | 位置 | 说明 |
 |---|---|---|
@@ -396,9 +539,9 @@ React 卸载整棵树 → 黑屏。修法：API 层所有列表强制返回 `[]`
 | 端到端 | `internal/e2e` | 假 LLM + 真 HTTP + 真 WebSocket + 真 SQLite |
 | 数据修复 | `internal/store/repair_test.go` | 碎片粘合、时间线重排、幂等性 |
 
-端到端覆盖了 11 个场景，包括：完整对话+记忆写入、错误处理、持久化、内嵌前端可服务、
+端到端覆盖了 12 个场景，包括：完整对话+记忆写入、错误处理、持久化、内嵌前端可服务、
 API 路由存在性、**空切片必须序列化成 `[]`**、SPA 回退、请求体上限、状态补丁、
-主动开口、**WebSocket 穿过中间件升级**。
+主动开口、**WebSocket 穿过中间件升级**、**bash 工具真跑并回填到 `tools[]`**。
 
 ```bash
 go test ./...              # 全量
@@ -414,10 +557,11 @@ make test                  # 两者都跑
 |---|---|---|
 | 鉴权 | **无**，`CheckOrigin` 放行所有来源 | 定位是本地单人工具；暴露公网前必须加反代 + 鉴权 |
 | 多用户 | 不支持，`mind_state` 是单行表 | 数据模型按单用户设计 |
-| 前端分包 | 单包 1.05 MB（gzip 336 KB） | 主要体积来自 antd；需要时用 `manualChunks` 拆 |
+| 前端分包 | 首屏 1.21 MB（gzip 387 KB），xlsx/mammoth/markdown 已按需拆出 | 主要体积来自 antd；需要时再拆 |
 | 向量索引 | 暴力遍历 `map` 逐个算余弦 | 语料 < 10⁵ 时可接受；再大需 HNSW/IVF |
-| Anthropic thinking | 只有代码路径，未真实联调 | 目前主力端点走 OpenAI 兼容协议 |
-| git | 未初始化仓库 | — |
+| Anthropic thinking | 三旋钮（模式 / 深度 / 预算）+ 总档位均已接通，已在真实端点验证 | 预算须 ≥1024 且 < max_tokens，越界会被静默归一化 |
+| Windows shell | pwsh7 → 5.1 → cmd → Git Bash 全链有单测，但未在真 Windows 上跑过 | 本机是 Alpine；`TestWindowsDegradeChain` 用注入的探测环境覆盖逻辑 |
+| git | 已初始化（MIT），提交与推送需用户提供凭证 | 环境内无 SSH key / gh / PAT，不代为推送 |
 | `internal/agent/tools.go` 的 `fetch` | 有 SSRF 防护（拒私网/回环/链路本地） | 但无出站限速 |
 
 ---
@@ -426,7 +570,7 @@ make test                  # 两者都跑
 
 ```bash
 # 构建（前后端一体）
-make build                    # → bin/jarvis（17 MB，单文件）
+make build                    # → bin/jarvis（19 MB，单文件）
 
 # 运行
 ./bin/jarvis -addr 0.0.0.0:8080
@@ -439,4 +583,6 @@ make build                    # → bin/jarvis（17 MB，单文件）
 界面里改的配置写入 `config.local.yaml`（`JARVIS_CONFIG` 可改），与启动配置分离，
 保证环境变量仍是最高优先级。
 
-数据目录只有 `jarvis.db` + WAL/SHM，备份即拷文件。
+数据目录：`jarvis.db` + WAL/SHM（拷文件即备份）、`uploads/`（附件与分享的资源，
+`sanitizeAttachments` 只认这里面的真实文件）、`bash-out/`（bash 长输出落盘，
+供模型再 grep）。

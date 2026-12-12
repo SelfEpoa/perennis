@@ -154,3 +154,103 @@ func TestEmptyPersonaFallsBack(t *testing.T) {
 		t.Error("默认人格描述太短，无法支撑稳定人设")
 	}
 }
+
+// TestFollowFastIsStrictlyChat 跟随就是严格跟随。
+//
+// 回归：syncFast / FollowChat 曾经"贴心"地保留 Fast 上残留的推理旋钮，
+// 于是设置界面显示「使用主模型」，实际发出去的 reasoning_effort 却是
+// 上一次独立配置留下的 low。用户在界面上完全看不到这个值，也就无从发现。
+func TestFollowFastIsStrictlyChat(t *testing.T) {
+	c := Default()
+	c.Chat.Protocol = ProtocolAnthropic
+	c.Chat.BaseURL = "https://api.anthropic.com"
+	c.Chat.Model = "claude-x"
+	c.Chat.APIKey = "chat-key"
+	c.Chat.MaxTokens = 16384 // 预算必须 < max_tokens，否则归一化会把它置 0
+	c.Chat.ReasoningEffort = "high"
+	c.Chat.ThinkingMode = "adaptive"
+	c.Chat.ThinkingBudget = 8192
+	c.Chat.AnthropicEffort = "xhigh"
+	c.Chat.Modalities = []string{"text", "image"}
+
+	// Fast 上残留一套完全不同的旧配置
+	c.Fast = c.Chat
+	c.Fast.FollowChat = true
+	c.Fast.Model = "old-fast"
+	c.Fast.ReasoningEffort = "low"
+	c.Fast.ThinkingMode = "enabled"
+	c.Fast.ThinkingBudget = 1024
+	c.Fast.AnthropicEffort = "low"
+	c.Fast.Modalities = []string{"text"}
+	c.Fast.MaxTokens = 900
+
+	// 走一遍归一化（这就是 putConfig 之后 happen 的路径）
+	if err := Normalize(c); err != nil {
+		t.Fatal(err)
+	}
+	c.FollowChat(c.Chat)
+
+	if c.Fast.Model != "claude-x" {
+		t.Errorf("跟随型应使用主模型，实际 %q", c.Fast.Model)
+	}
+	if c.Fast.ReasoningEffort != "high" {
+		t.Errorf("跟随型推理级别应等于主模型 high，实际 %q", c.Fast.ReasoningEffort)
+	}
+	if c.Fast.ThinkingMode != "adaptive" {
+		t.Errorf("跟随型思考模式应等于主模型 adaptive，实际 %q", c.Fast.ThinkingMode)
+	}
+	if c.Fast.AnthropicEffort != "xhigh" {
+		t.Errorf("跟随型思考深度应等于主模型 xhigh，实际 %q", c.Fast.AnthropicEffort)
+	}
+	if c.Fast.ThinkingBudget != 8192 {
+		t.Errorf("跟随型思考预算应等于主模型 8192，实际 %d", c.Fast.ThinkingBudget)
+	}
+	if len(c.Fast.Modalities) != 2 {
+		t.Errorf("跟随型模态应等于主模型 [text image]，实际 %v", c.Fast.Modalities)
+	}
+	// 但输出上限与温度保持辅助端点自己的轻量值
+	if c.Fast.MaxTokens != 900 {
+		t.Errorf("跟随型的输出上限应保持轻量 900，实际 %d", c.Fast.MaxTokens)
+	}
+}
+
+// TestIndependentFastKeepsItsOwnKnobs 独立型绝不被 Chat 覆盖。
+func TestIndependentFastKeepsItsOwnKnobs(t *testing.T) {
+	c := Default()
+	c.Chat.Protocol = ProtocolAnthropic
+	c.Chat.Model = "claude-x"
+	c.Chat.ReasoningEffort = "high"
+	c.Chat.ThinkingMode = "adaptive"
+	c.Chat.AnthropicEffort = "xhigh"
+	c.Chat.Modalities = []string{"text", "image", "audio"}
+
+	c.Fast = c.Chat
+	c.Fast.FollowChat = false
+	c.Fast.Protocol = ProtocolOpenAI
+	c.Fast.BaseURL = "https://api.deepseek.com/v1"
+	c.Fast.APIKey = "fast-key"
+	c.Fast.Model = "deepseek-chat"
+	c.Fast.ReasoningEffort = "low"
+	c.Fast.ThinkingMode = ""
+	c.Fast.AnthropicEffort = ""
+	c.Fast.Modalities = []string{"text"}
+	c.Fast.MaxTokens = 700
+
+	if err := Normalize(c); err != nil {
+		t.Fatal(err)
+	}
+	c.FollowChat(c.Chat)
+
+	if c.Fast.Protocol != ProtocolOpenAI || c.Fast.Model != "deepseek-chat" {
+		t.Errorf("独立型端点被覆盖了: %s %s", c.Fast.Protocol, c.Fast.Model)
+	}
+	if c.Fast.ReasoningEffort != "low" {
+		t.Errorf("独立型推理级别被覆盖: %q", c.Fast.ReasoningEffort)
+	}
+	if len(c.Fast.Modalities) != 1 || c.Fast.Modalities[0] != "text" {
+		t.Errorf("独立型模态被覆盖: %v", c.Fast.Modalities)
+	}
+	if c.Fast.MaxTokens != 700 {
+		t.Errorf("独立型输出上限被覆盖: %d", c.Fast.MaxTokens)
+	}
+}

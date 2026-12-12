@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS messages (
 	thought     TEXT NOT NULL DEFAULT '',
 	mood_json   TEXT NOT NULL DEFAULT '',
 	tools_json  TEXT NOT NULL DEFAULT '',
+	attachments_json TEXT NOT NULL DEFAULT '',
+	shares_json TEXT NOT NULL DEFAULT '',
 	created_at  INTEGER NOT NULL,
 	seq         INTEGER NOT NULL,
 	tokens_in   INTEGER NOT NULL DEFAULT 0,
@@ -169,7 +171,13 @@ func (d *DB) migrate() error {
 		return fmt.Errorf("初始化数据库失败: %w", err)
 	}
 	// 老库补列：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列。
-	return d.ensureColumn("messages", "tools_json", "TEXT NOT NULL DEFAULT ''")
+	if err := d.ensureColumn("messages", "tools_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := d.ensureColumn("messages", "attachments_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	return d.ensureColumn("messages", "shares_json", "TEXT NOT NULL DEFAULT ''")
 }
 
 // ensureColumn 幂等地给已有表补一列（SQLite 不支持 ADD COLUMN IF NOT EXISTS）。

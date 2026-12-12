@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -24,6 +25,9 @@ type Event struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data,omitempty"`
 	At   int64           `json:"at"`
+	// Session 是事件所属会话。以前没有这个字段，前端只能"收到就渲染"，
+	// 于是切换会话或同时开多个标签页时，A 会话的流式输出会跑到 B 会话里。
+	Session string `json:"session,omitempty"`
 }
 
 type ThinkEvent struct {
@@ -48,6 +52,21 @@ type RecallEvent struct {
 	Memory *memory.Memory `json:"memory"`
 }
 
+// LiveSnapshot 是「正在进行的这一轮」的实时快照。
+//
+// 为什么需要它：实时内容以前只存在于 WS 事件里，前端一旦刷新或切会话，
+// 这些事件就永远丢了——界面回到空闲，后端还在跑，用户以为它停了。
+// 服务端在内存里保留一份快照，重连 / 切回来时一次性取回，接上后续事件即可继续渲染。
+type LiveSnapshot struct {
+	SessionID string           `json:"session_id"`
+	Running   bool             `json:"running"`
+	StartedAt int64            `json:"started_at"`
+	Thoughts  []ThinkEvent     `json:"thoughts"`
+	Recalled  []*memory.Memory `json:"recalled"`
+	Tools     []ToolEvent      `json:"tools"`
+	Draft     string           `json:"draft"`
+}
+
 type StateEvent struct {
 	State *mind.State `json:"state"`
 }
@@ -60,8 +79,10 @@ type DoneEvent struct {
 	// 否则刚生成的这条消息要等刷页之后才看得到思考过程。
 	Thought string `json:"thought"`
 	// Tools 是本回合的工具调用轨迹，一起回给前端即时渲染。
-	Tools     []ToolEvent `json:"tools,omitempty"`
-	Proactive bool        `json:"proactive"`
+	Tools []ToolEvent `json:"tools,omitempty"`
+	// Shares 是本回合主动分享给用户的资源（图片/网页/文件/音频/视频）。
+	Shares    []store.Share `json:"shares,omitempty"`
+	Proactive bool          `json:"proactive"`
 }
 
 // Agent 是贾维斯的运行时。
@@ -83,6 +104,12 @@ type Agent struct {
 	lastActive int64
 	emit       func(Event)
 	busy       atomic.Bool
+
+	// liveMu 保护 live 与 currentSession。
+	// live 是「当前正在进行的一轮」的快照，供重连 / 切会话时恢复界面。
+	liveMu         sync.Mutex
+	live           *LiveSnapshot
+	currentSession string
 }
 
 func New(cfg *config.Config, db *store.DB, mem *memory.Engine, mindRepo *mind.Repo) *Agent {
@@ -94,7 +121,12 @@ func New(cfg *config.Config, db *store.DB, mem *memory.Engine, mindRepo *mind.Re
 		mind: mindRepo,
 		db:   db,
 	}
-	a.tools = BuildTools(ToolDeps{Mem: mem, DB: db})
+	a.tools = BuildTools(ToolDeps{
+		Mem: mem, DB: db,
+		// 主动分享的本地文件要落到浏览器可访问的目录，否则前端拿到的是服务器路径。
+		UploadsDir: filepath.Join(cfg.DataDir, "uploads"),
+		DataDir:    cfg.DataDir,
+	}, cfg.Tools, cfg.Chat.Modalities)
 	return a
 }
 
@@ -109,7 +141,95 @@ func (a *Agent) send(t string, data any) {
 	if err != nil {
 		return
 	}
-	a.emit(Event{Type: t, Data: raw, At: time.Now().UnixMilli()})
+	a.liveMu.Lock()
+	sess := a.currentSession
+	a.liveMu.Unlock()
+	a.emit(Event{Type: t, Data: raw, At: time.Now().UnixMilli(), Session: sess})
+}
+
+// ---------- 进行中快照 ----------
+
+// beginLive 在一轮开始时创建快照。
+// 之后每个事件都同时写进快照，于是刷新/断线重连能拿回「进行到哪了」。
+func (a *Agent) beginLive(sessionID string) {
+	a.liveMu.Lock()
+	a.currentSession = sessionID
+	a.live = &LiveSnapshot{SessionID: sessionID, Running: true, StartedAt: time.Now().UnixMilli()}
+	a.liveMu.Unlock()
+}
+
+// endLive 本轮结束，清掉快照（但保留 currentSession 供后续事件归属）。
+func (a *Agent) endLive() {
+	a.liveMu.Lock()
+	if a.live != nil {
+		a.live.Running = false
+	}
+	a.live = nil
+	a.liveMu.Unlock()
+}
+
+// Live 返回某会话正在进行的快照；没有则返回 running=false 的空壳。
+// 前端用它判断「我刚打开的会话是不是还在跑」。
+func (a *Agent) Live(sessionID string) LiveSnapshot {
+	a.liveMu.Lock()
+	defer a.liveMu.Unlock()
+	if a.live == nil || !a.live.Running || (sessionID != "" && a.live.SessionID != sessionID) {
+		return LiveSnapshot{SessionID: sessionID, Running: false, Thoughts: []ThinkEvent{},
+			Recalled: []*memory.Memory{}, Tools: []ToolEvent{}}
+	}
+	// 拷一份出去，避免调用方拿到正在被改写的切片。
+	out := *a.live
+	out.Thoughts = append([]ThinkEvent{}, a.live.Thoughts...)
+	out.Recalled = append([]*memory.Memory{}, a.live.Recalled...)
+	out.Tools = append([]ToolEvent{}, a.live.Tools...)
+	return out
+}
+
+// recordThought 把一条内心活动写进快照。
+func (a *Agent) recordThought(stage, text string) {
+	a.liveMu.Lock()
+	if a.live != nil {
+		a.live.Thoughts = append(a.live.Thoughts, ThinkEvent{Stage: stage, Text: text})
+	}
+	a.liveMu.Unlock()
+}
+
+// recordRecall 把一次召回写进快照。
+func (a *Agent) recordRecall(m *memory.Memory) {
+	a.liveMu.Lock()
+	if a.live != nil && m != nil {
+		a.live.Recalled = append(a.live.Recalled, m)
+	}
+	a.liveMu.Unlock()
+}
+
+// recordDraft 把流式正文追加进快照。
+func (a *Agent) recordDraft(text string) {
+	a.liveMu.Lock()
+	if a.live != nil {
+		a.live.Draft += text
+	}
+	a.liveMu.Unlock()
+}
+
+// recordTool 更新快照里的工具调用（同 id 覆盖）。
+func (a *Agent) recordTool(ev ToolEvent) {
+	a.liveMu.Lock()
+	if a.live != nil {
+		off := -1
+		for i := range a.live.Tools {
+			if a.live.Tools[i].ID == ev.ID {
+				off = i
+				break
+			}
+		}
+		if off >= 0 {
+			a.live.Tools[off] = ev
+		} else {
+			a.live.Tools = append(a.live.Tools, ev)
+		}
+	}
+	a.liveMu.Unlock()
 }
 
 // recordInner 只记录到本回合的独白缓冲，不广播。
@@ -134,6 +254,7 @@ func (a *Agent) think(stage, text string) {
 	// 之前推理单独存一个数组、落库时拼在最前面，导致「体会 / 回想」被排到了推理后面，
 	// 时间线是倒的。
 	a.recordInner(stage, text)
+	a.recordThought(stage, text)
 	a.send("think", ThinkEvent{Stage: stage, Text: text})
 }
 
@@ -161,6 +282,9 @@ type TurnRequest struct {
 	Proactive bool
 	// Hint 用于主动开口时给出线索（如未完成的 goal）。
 	Hint string
+	// Attachments 是用户随消息附上的文件元数据（不含内容）。
+	// 这里只把它们交给模型看，读不读、怎么读由模型调多模态工具决定。
+	Attachments []store.Attachment
 }
 
 // Turn 执行完整的认知循环。
@@ -179,6 +303,10 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 	defer a.busy.Store(false)
 
 	start := time.Now()
+	// 先建快照再落用户消息：前端一旦收到 user 事件就会把界面置成「思考中」，
+	// 此时快照必须已经就位，否则重连时拿不到这一轮的进度。
+	a.beginLive(req.SessionID)
+	defer a.endLive()
 	a.resetInner()
 	session, err := a.db.GetSession(ctx, req.SessionID)
 	if err != nil {
@@ -196,9 +324,10 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 
 	// ---------- 持久化用户消息 ----------
 	userMsg := &store.Message{
-		SessionID: req.SessionID,
-		Role:      "user",
-		Content:   req.Text,
+		SessionID:   req.SessionID,
+		Role:        "user",
+		Content:     req.Text,
+		Attachments: req.Attachments,
 	}
 	if req.Proactive {
 		userMsg.Role = "system"
@@ -208,7 +337,8 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 		return err
 	}
 	a.lastActive = start.Unix()
-	a.send("user", map[string]any{"id": userMsg.ID, "content": userMsg.Content, "seq": userMsg.Seq, "proactive": req.Proactive})
+	a.send("user", map[string]any{"id": userMsg.ID, "content": userMsg.Content, "seq": userMsg.Seq,
+		"proactive": req.Proactive, "attachments": userMsg.Attachments})
 
 	// ---------- ① 认知评估 ----------
 	var appraisal *mind.Appraisal
@@ -265,6 +395,7 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 	}
 	if len(mems) > 0 {
 		for _, m := range mems {
+			a.recordRecall(m)
 			a.send("recall", RecallEvent{Memory: m})
 		}
 		a.think("recall", fmt.Sprintf("想起了 %d 件事，最清晰的是：%s", len(mems), truncate(mems[0].Content, 60)))
@@ -299,12 +430,25 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 	if err != nil {
 		return err
 	}
-	llmMsgs := buildHistory(history, a.cfg.Mind.Name)
+	llmMsgs := buildHistory(history, a.cfg.Mind.Name, a.cfg.Chat.Modalities)
 
-	content, usage, toolLog, err := a.generate(ctx, systemPrompt, llmMsgs)
+	content, usage, toolLog, shares, err := a.generate(ctx, systemPrompt, llmMsgs)
 	if err != nil {
 		// 把错误也变成贾维斯的一句话，而不是抛白屏。
-		content = errorLine(err)
+		//
+		// 关键：如果失败前已经流式吐出了正文，**不能丢掉它**。
+		// 之前唯一的处理是把 content 换成一句错误话术，而错误话术的落库
+		// 用的又是那个已经被 cancel 的 ctx（见下面 AppendMessage），
+		// 于是这一轮在界面上跑了几十分钟、最后什么都没有——
+		// 用户看到的就是「回复整体消失」。现在两条都改：
+		// 已经说出来的那半句要留下，落库也不能用已取消的 ctx。
+		partial := strings.TrimSpace(content)
+		switch {
+		case partial != "":
+			content = partial + "\n\n（…这一轮中断了：" + err.Error() + "）"
+		default:
+			content = errorLine(err)
+		}
 		a.think("error", "生成失败："+err.Error())
 	}
 
@@ -325,11 +469,16 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 		Thought:   strings.Join(thoughts, "\n"),
 		Tools:     toolsSnap,
 		Mood:      moodSnap,
+		Shares:    shares,
 		TokensIn:  usage.PromptTokens,
 		TokensOut: usage.CompletionTokens,
 		Proactive: req.Proactive,
 	}
-	if err := a.db.AppendMessage(ctx, reply); err != nil {
+	// 落库与记忆写入都不能用那个可能已经被取消的 ctx：
+	// /api/chat 给了 6 分钟上限，超时正是**最需要**把「跑到哪了」写下来的时刻，
+	// 用 ctx 去写库只会得到 context canceled，等同于没写。
+	writeCtx := context.WithoutCancel(ctx)
+	if err := a.db.AppendMessage(writeCtx, reply); err != nil {
 		return err
 	}
 	a.send("done", DoneEvent{
@@ -338,12 +487,13 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 		Usage:     usage,
 		Thought:   reply.Thought,
 		Tools:     toolLog,
+		Shares:    shares,
 		Proactive: reply.Proactive,
 	})
 
 	// 首条消息自动命名会话。主动开口的内容不能当标题（那是它说的话，不是用户的话题）。
 	if !req.Proactive && (session.MessageCount == 0 || session.Title == "新的对话" || session.Title == "初次见面") {
-		_ = a.db.RenameSession(ctx, session.ID, store.TrimTitle(req.Text))
+		_ = a.db.RenameSession(writeCtx, session.ID, store.TrimTitle(req.Text))
 	}
 
 	// ---------- ⑤ 记忆编码 + 状态保存 ----------
@@ -351,7 +501,7 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 	a.turnNo++
 	turn := a.turnNo
 	a.mu.Unlock()
-	_ = a.mind.Save(ctx, state)
+	_ = a.mind.Save(writeCtx, state)
 
 	// postTurn 里的内心活动属于后台任务，前端在 done 之后会忽略，
 	// 不会重新拉起「思考中」状态。
@@ -362,11 +512,13 @@ func (a *Agent) Turn(ctx context.Context, req TurnRequest) error {
 }
 
 // generate 执行带工具循环的流式生成。
-func (a *Agent) generate(ctx context.Context, system string, msgs []llm.Message) (string, llm.Usage, []ToolEvent, error) {
+func (a *Agent) generate(ctx context.Context, system string, msgs []llm.Message) (string, llm.Usage, []ToolEvent, []store.Share, error) {
 	var (
 		usage   llm.Usage
 		toolLog []ToolEvent
 		answer  strings.Builder
+		// shares 是本回合它主动分享给用户的资源，随消息一起落库并回给前端。
+		shares []store.Share
 	)
 	toolDefs := make([]llm.Tool, 0, len(a.tools))
 	toolMap := map[string]ToolImpl{}
@@ -375,22 +527,40 @@ func (a *Agent) generate(ctx context.Context, system string, msgs []llm.Message)
 		toolMap[t.Def.Name] = t
 	}
 
-	const maxRounds = 6
+	const maxRoundsDefault = 6
+	// maxRounds 是设置里可配的轮数上限（默认 8）。
+	// 写死在代码里的时候，一次需要多步排错的活很容易在 6 轮里用尽工具轮次，
+	// 于是模型连收尾的话都没机会说——用户看到的就是「干到一半自己停了」。
+	maxRounds := a.cfg.Chat.MaxRounds
+	if maxRounds <= 0 {
+		maxRounds = maxRoundsDefault
+	}
 	// preamble 收集工具调用轮回里的"前言"（模型说要做什么），
 	// 若最终轮模型什么都没说，就用它兜底，避免用户只看到一片空白。
 	var preamble []string
-	for round := 0; round < maxRounds; round++ {
+	// 循环多跑一轮（round == maxRounds）专门用来「强制收尾」：
+	// 之前是把 toolDefs 置空之后就退出了循环，模型根本没有机会就已完成的工作
+	// 说一句话——落库的助手消息 content 为空，用户看到的就是「干到一半突然停了」。
+	// 这不是模型的问题，是少发了一次请求。
+	for round := 0; round <= maxRounds; round++ {
+		finalRound := round == maxRounds
+		defs := toolDefs
+		if finalRound {
+			// 收尾轮不再提供工具，逼它把结论说出来。
+			defs = nil
+		}
 		var roundText strings.Builder
 		// 推理增量必须整段累积。streaming 的 Thinking 是**字符级碎片**，
 		// 逐条 append 再按行 join，会把一段连续思考拆成几十行碎词（实测平均每行 8 字）。
 		// 实时界面看的是拼接后的流，所以只有刷新后才暴露这个 bug。
 		var roundReasoning strings.Builder
-		resp, err := a.chat.Stream(llm.Request{
-			System:      system,
-			Messages:    msgs,
-			Tools:       toolDefs,
-			Temperature: a.cfg.Chat.Temperature,
-			MaxTokens:   a.cfg.Chat.MaxTokens,
+		resp, err := a.chat.Stream(ctx, llm.Request{
+			System:          system,
+			Messages:        msgs,
+			Tools:           defs,
+			Temperature:     a.cfg.Chat.Temperature,
+			MaxTokens:       a.cfg.Chat.MaxTokens,
+			ReasoningEffort: a.cfg.Chat.ReasoningEffort,
 		}, func(c llm.Chunk) error {
 			if c.Thinking != "" {
 				roundReasoning.WriteString(c.Thinking)
@@ -399,10 +569,13 @@ func (a *Agent) generate(ctx context.Context, system string, msgs []llm.Message)
 			if c.Text != "" {
 				roundText.WriteString(c.Text)
 				answer.WriteString(c.Text)
+				a.recordDraft(c.Text)
 				a.send("token", TokenEvent{Text: c.Text})
 			}
 			if c.ToolStart != nil {
-				a.send("tool", ToolEvent{ID: c.ToolStart.ID, Name: c.ToolStart.Name})
+				st := ToolEvent{ID: c.ToolStart.ID, Name: c.ToolStart.Name}
+				a.recordTool(st)
+				a.send("tool", st)
 			}
 			return nil
 		})
@@ -414,12 +587,16 @@ func (a *Agent) generate(ctx context.Context, system string, msgs []llm.Message)
 			a.recordInner("reasoning", s)
 		}
 		if err != nil {
-			return answer.String(), usage, toolLog, err
+			return answer.String(), usage, toolLog, shares, err
 		}
 		usage.PromptTokens += resp.Usage.PromptTokens
 		usage.CompletionTokens += resp.Usage.CompletionTokens
 
 		if !resp.Message.HasToolUse() {
+			break
+		}
+		if finalRound {
+			// 收尾轮居然还在要工具（说明它把结论当成了工具参数），不再执行，直接结束。
 			break
 		}
 		if s := strings.TrimSpace(roundText.String()); s != "" {
@@ -433,7 +610,71 @@ func (a *Agent) generate(ctx context.Context, system string, msgs []llm.Message)
 				msgs = append(msgs, toolResultMsg(tu.ToolUseID, "工具不存在: "+tu.ToolName, true))
 				continue
 			}
+			// 模态工具：成功时工具本身不返回任何文本，而是往上下文注入媒体块；
+			// 失败时返回值就是失败信息，不注入媒体，也不报错（不中断工具循环）。
+			if impl.Attach != nil {
+				a.think("tool", "调用 "+tu.ToolName+"…")
+				a.recordTool(ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input)})
+				a.send("tool", ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input)})
+				mctx, mcancel := context.WithTimeout(ctx, 45*time.Second)
+				block, failText := impl.Attach(mctx, tu.Input)
+				mcancel()
+				if block != nil {
+					// 空的 tool_result 占位（协议要求每个 tool_use 都要有结果），
+					// 真正的「内容」是中下一条 user 消息里的媒体块。
+					msgs = append(msgs, toolResultMsg(tu.ToolUseID, "", false))
+					msgs = append(msgs, mediaMessage(*block))
+					ev := ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input),
+						Result: "已注入上下文：" + mediaSummary(*block), Done: true}
+					toolLog = append(toolLog, ev)
+					a.recordTool(ev)
+					a.send("tool", ev)
+				} else {
+					if strings.TrimSpace(failText) == "" {
+						failText = "媒体加载失败（没有更多信息）"
+					}
+					msgs = append(msgs, toolResultMsg(tu.ToolUseID, failText, true))
+					ev := ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input),
+						Error: failText, Done: true}
+					toolLog = append(toolLog, ev)
+					a.recordTool(ev)
+					a.send("tool", ev)
+				}
+				continue
+			}
+			// 分享工具：把它找到的资源交给用户。成功后返回一份可展示的卡片数据，
+			// 同时给模型一句「已送达」的短回执（不要求它复述）。失败同样不报错。
+			if impl.Share != nil {
+				a.think("tool", "调用 "+tu.ToolName+"…")
+				a.recordTool(ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input)})
+				a.send("tool", ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input)})
+				sctx, scancel := context.WithTimeout(ctx, 45*time.Second)
+				sh, failText := impl.Share(sctx, tu.Input)
+				scancel()
+				if sh != nil {
+					shares = append(shares, *sh)
+					ack := fmt.Sprintf("已经分享给对方了：「%s」（%s）。对方现在能看到卡片，不需要你在回复里再贴一遍。", sh.Title, sh.Kind)
+					msgs = append(msgs, toolResultMsg(tu.ToolUseID, ack, false))
+					ev := ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input),
+						Result: "已分享：" + sh.Title, Done: true}
+					toolLog = append(toolLog, ev)
+					a.recordTool(ev)
+					a.send("tool", ev)
+				} else {
+					if strings.TrimSpace(failText) == "" {
+						failText = "分享失败（没有更多信息）"
+					}
+					msgs = append(msgs, toolResultMsg(tu.ToolUseID, failText, true))
+					ev := ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input),
+						Error: failText, Done: true}
+					toolLog = append(toolLog, ev)
+					a.recordTool(ev)
+					a.send("tool", ev)
+				}
+				continue
+			}
 			a.think("tool", "调用 "+tu.ToolName+"…")
+			a.recordTool(ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input)})
 			a.send("tool", ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input)})
 			tctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 			out, err := impl.Run(tctx, tu.Input)
@@ -443,24 +684,52 @@ func (a *Agent) generate(ctx context.Context, system string, msgs []llm.Message)
 				msgs = append(msgs, toolResultMsg(tu.ToolUseID, out, true))
 				ev := ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input), Error: err.Error(), Done: true}
 				toolLog = append(toolLog, ev)
+				a.recordTool(ev)
 				a.send("tool", ev)
 			} else {
 				msgs = append(msgs, toolResultMsg(tu.ToolUseID, out, false))
 				ev := ToolEvent{ID: tu.ToolUseID, Name: tu.ToolName, Args: string(tu.Input), Result: truncate(out, 1200), Done: true}
 				toolLog = append(toolLog, ev)
+				a.recordTool(ev)
 				a.send("tool", ev)
 			}
-		}
-		if round == maxRounds-1 {
-			// 强制收束：不再提供工具
-			toolDefs = nil
 		}
 	}
 	final := strings.TrimSpace(answer.String())
 	if final == "" && len(preamble) > 0 {
 		final = preamble[len(preamble)-1]
 	}
-	return final, usage, toolLog, nil
+	// 最后兜底：模型把工具跑完却一句话都没说（实测 6 轮全是 bash 就会这样），
+	// 这里按实际做过的事写一句概述，绝不让助手消息变成空白气泡。
+	if final == "" {
+		final = summarizeTurn(toolLog, shares)
+	}
+	return final, usage, toolLog, shares, nil
+}
+
+// summarizeTurn 在模型没有给出任何文字时，用它这一轮实际做的事拼一句话。
+// 宁可机械，也不能让用户面对一个空回复。
+func summarizeTurn(toolLog []ToolEvent, shares []store.Share) string {
+	if len(shares) > 0 {
+		names := make([]string, 0, len(shares))
+		for _, s := range shares {
+			names = append(names, s.Title)
+		}
+		return "给你放好了：" + strings.Join(names, "、") + "。"
+	}
+	if len(toolLog) > 0 {
+		fail := 0
+		for _, t := range toolLog {
+			if t.Error != "" {
+				fail++
+			}
+		}
+		if fail == len(toolLog) {
+			return fmt.Sprintf("我试了 %d 次，全都失败了——细节在上面的工具记录里。", fail)
+		}
+		return fmt.Sprintf("做完了，一共动了 %d 次工具，细节在上面的记录里。", len(toolLog))
+	}
+	return "（这一轮我没有想好要说什么。）"
 }
 
 func toolResultMsg(id, content string, isErr bool) llm.Message {
@@ -472,12 +741,40 @@ func toolResultMsg(id, content string, isErr bool) llm.Message {
 	}
 }
 
-func buildHistory(msgs []*store.Message, name string) []llm.Message {
+// mediaMessage 把媒体块包成一条 user 消息注入上下文。
+// 用 user 角色而不是 tool 结果，是因为两家协议对「工具输出」的模态支持都很窄，
+// 而 user 消息里的图片 / 音频被所有多模态端点接受。消息本身带一句中性的说明，
+// 让模型知道这块东西从哪来，不能说成「用户刚刚发给我的」。
+func mediaMessage(b llm.Block) llm.Message {
+	caption := b.Caption
+	if caption == "" {
+		caption = "（上面这份素材是通过工具加载进来的，不是用户刚刚发送的）"
+	}
+	return llm.Message{Role: llm.RoleUser, Blocks: []llm.Block{
+		{Type: llm.BlockText, Text: caption},
+		b,
+	}}
+}
+
+// mediaSummary 给工具事件面板用的人类可读描述。
+func mediaSummary(b llm.Block) string {
+	size := "远端地址"
+	if b.Data != "" {
+		size = fmt.Sprintf("%.1fKB base64", float64(len(b.Data))/1024)
+	}
+	return fmt.Sprintf("%s %s（%s）", b.Type, b.MimeType, size)
+}
+
+func buildHistory(msgs []*store.Message, name string, modalities []string) []llm.Message {
 	out := make([]llm.Message, 0, len(msgs))
 	for _, m := range msgs {
 		switch m.Role {
 		case "user":
-			out = append(out, llm.TextMessage(llm.RoleUser, m.Content))
+			text := m.Content
+			if len(m.Attachments) > 0 {
+				text += "\n\n" + RenderAttachments(m.Attachments, modalities)
+			}
+			out = append(out, llm.TextMessage(llm.RoleUser, text))
 		case "assistant":
 			// 主动开口的助手消息在历史里保留，但用括号标注，避免模型误以为用户在说话。
 			text := m.Content
@@ -491,10 +788,12 @@ func buildHistory(msgs []*store.Message, name string) []llm.Message {
 		}
 	}
 	// 合并相邻同角色，部分上游（Anthropic）要求严格交替。
+	// 注意：必须合并 Blocks 而不是 PlainText——否则夹在中间的图片 / 音频块
+	// 会在合并时被当成纯文本丢掉（多模态就静默失效了）。
 	merged := make([]llm.Message, 0, len(out))
 	for _, m := range out {
 		if n := len(merged); n > 0 && merged[n-1].Role == m.Role {
-			merged[n-1] = llm.TextMessage(m.Role, merged[n-1].PlainText()+"\n"+m.PlainText())
+			merged[n-1].Blocks = append(merged[n-1].Blocks, m.Blocks...)
 			continue
 		}
 		merged = append(merged, m)

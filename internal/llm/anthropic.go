@@ -20,6 +20,22 @@ type AnthropicClient struct {
 	Model        string
 	Timeout      time.Duration
 	ExtraHeaders map[string]string
+	// Reasoning 是推理强度，映射到 thinking.budget_tokens。
+	Reasoning string
+	// ThinkingMode 显式指定 thinking.type（disabled / enabled / adaptive / between_tools）。
+	// 留空则按 Reasoning 推导。
+	ThinkingMode string
+	// ThinkingBudget 显式指定 thinking.budget_tokens；0 表示按 Reasoning 推导。
+	ThinkingBudget int
+	// Effort 显式指定 output_config.effort（low…max）；留空则按 Reasoning 推导。
+	// 它与 ThinkingBudget 是两个不同的旋钮：预算决定「能想多久」，
+	// effort 决定「肯想多深」，所以分开配置。
+	Effort string
+	// MaxTokensDefault 是这个端点「没显式指定时」的输出上限。
+	// 辅助请求（内心评估 / 记忆编码 / 摘要）靠它拿到本端点的值。
+	MaxTokensDefault int
+	// Retry 是失败重试策略。
+	Retry RetryPolicy
 
 	http *http.Client
 	once sync.Once
@@ -98,6 +114,20 @@ type anRequest struct {
 	Stream      bool        `json:"stream"`
 	Tools       []anTool    `json:"tools,omitempty"`
 	StopSeqs    []string    `json:"stop_sequences,omitempty"`
+	// Thinking 开启扩展思考。开启时官方要求 temperature 必须为 1，
+	// 所以下面发请求时会把 temperature 置 0（omitempty 就不会序列化）。
+	Thinking *anThinking `json:"thinking,omitempty"`
+	// OutputConfig 承载 effort 这种新式强度旋钮（low…max）。
+	OutputConfig *anOutputConfig `json:"output_config,omitempty"`
+}
+
+type anThinking struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
+type anOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
 }
 
 func toAnMessages(msgs []Message) []anMessage {
@@ -114,7 +144,7 @@ func toAnMessages(msgs []Message) []anMessage {
 				blocks = append(blocks, anBlock{
 					Type:      "tool_result",
 					ToolUseID: b.ResultFor,
-					Content:   b.Text,
+					Content:   toolResultText(b),
 					IsError:   b.IsError,
 				})
 			}
@@ -138,13 +168,26 @@ func toAnMessages(msgs []Message) []anMessage {
 						blocks = append(blocks, anBlock{Type: "text", Text: b.Text})
 					}
 				case BlockImage:
-					if mt, data, ok := parseDataURL(b.ImageURL); ok {
+					u := b.MediaURL()
+					if mt, data, ok := parseDataURL(u); ok {
 						blocks = append(blocks, anBlock{Type: "image", Source: &struct {
 							Type      string `json:"type"`
 							MediaType string `json:"media_type"`
 							Data      string `json:"data"`
 						}{Type: "base64", MediaType: mt, Data: data}})
+					} else {
+						// Anthropic 的 image 块只收 base64，远端 URL 必须退化成文本，
+						// 否则整轮请求会 400（而用户只是想让模型看一张网图）。
+						blocks = append(blocks, anBlock{Type: "text", Text: "[图片] " + u})
 					}
+				case BlockAudio:
+					if mt, data, ok := parseDataURL(b.MediaURL()); ok {
+						blocks = append(blocks, anBlock{Type: "text", Text: fmt.Sprintf("[音频 %s，%d 字节 base64] 当前 Anthropic 协议不支持音频输入。", mt, len(data))})
+					} else {
+						blocks = append(blocks, anBlock{Type: "text", Text: "[音频] " + b.MediaURL()})
+					}
+				case BlockVideo:
+					blocks = append(blocks, anBlock{Type: "text", Text: "[视频] " + b.MediaURL()})
 				case BlockToolUse:
 					input := b.Input
 					if len(input) == 0 {
@@ -165,6 +208,19 @@ func toAnMessages(msgs []Message) []anMessage {
 	return out
 }
 
+// toolResultText 把工具结果的文本提取出来。空的 tool_result 在 Anthropic 上
+// 会被当成非法参数，而模态工具成功时我们确实不需要返回任何文字，
+// 所以这里给一个不会干扰语义的占位符。
+func toolResultText(b Block) string {
+	if strings.TrimSpace(b.Text) == "" {
+		if b.IsError {
+			return "（无说明）"
+		}
+		return "（已加载）"
+	}
+	return b.Text
+}
+
 func parseDataURL(s string) (mime, data string, ok bool) {
 	if !strings.HasPrefix(s, "data:") {
 		return "", "", false
@@ -177,8 +233,12 @@ func parseDataURL(s string) (mime, data string, ok bool) {
 	return rest[:idx], rest[idx+len(";base64,"):], true
 }
 
-func (c *AnthropicClient) Stream(req Request, emit Emitter) (*Response, error) {
+func (c *AnthropicClient) Stream(ctx context.Context, req Request, emit Emitter) (*Response, error) {
 	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		// 不写死 2048：辅助端点常常只要几百 token，用本端点配置的值更合理。
+		maxTokens = c.MaxTokensDefault
+	}
 	if maxTokens <= 0 {
 		maxTokens = 2048
 	}
@@ -196,35 +256,166 @@ func (c *AnthropicClient) Stream(req Request, emit Emitter) (*Response, error) {
 			body.Tools = append(body.Tools, anTool{Name: t.Name, Description: t.Description, InputSchema: t.Schema})
 		}
 	}
+	// 扩展思考：根据强度选择 thinking.type 或 output_config.effort。
+	//
+	// 三种形态分别对应：
+	//   - adaptive / between_tools：直接给 type，预算交给模型；
+	//   - minimal/low/medium/high/xhigh/max：给 enabled + budget_tokens（官方硬要求
+	//     ≥1024 且 < max_tokens），同时把同名的 effort 一并下发（新模型用它，老模型忽略）；
+	//   - none / off：什么都不发。
+	//
+	// 开了 thinking 就不能显式传 temperature，所以这里统一让出。
+	if t, oc := c.thinkingConfig(req.ReasoningEffort, maxTokens); t != nil || oc != nil {
+		body.Thinking = t
+		body.OutputConfig = oc
+		body.Temperature = 0
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt*attempt) * 800 * time.Millisecond)
-		}
-		resp, err := c.do(payload)
+	resp, err := retryLoop(ctx, c.Retry, func() (*Response, error) {
+		r, err := c.do(ctx, payload)
 		if err != nil {
-			lastErr = err
-			if ae, ok := err.(*APIError); ok && !isRetryable(ae.Status) {
-				return nil, err
-			}
-			continue
+			return nil, err
 		}
-		out, err := c.consume(resp, emit)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return out, nil
+		return c.consume(r, emit)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("anthropic 请求失败（已重试）: %w", lastErr)
+	return resp, nil
 }
 
-func (c *AnthropicClient) do(payload []byte) (*http.Response, error) {
+// reasoningBudget 把推理强度映射到 Anthropic 的 thinking.budget_tokens。
+// 官方要求 budget_tokens ≥ 1024 且 < max_tokens。
+//
+// 强度 → 预算的对应关系是按官方文档的量级铺开的：
+// minimal 1024 / low 2048 / medium 4096 / high 8192 / xhigh 16384 / max 32000。
+// adaptive / between_tools 不用固定预算（前者交给模型决定，后者是开关语义）。
+func (c *AnthropicClient) reasoningBudget(reqLevel string, maxTokens int) int {
+	level := normalizeLevel(reqLevel)
+	if level == "" {
+		level = normalizeLevel(c.Reasoning)
+	}
+	var want int
+	switch level {
+	case "minimal":
+		want = 1024
+	case "low":
+		want = 2048
+	case "medium":
+		want = 4096
+	case "high":
+		want = 8192
+	case "xhigh":
+		want = 16384
+	case "max":
+		want = 32000
+	default:
+		return 0
+	}
+	if maxTokens > 0 && want >= maxTokens {
+		want = maxTokens - 512
+	}
+	if want < 1024 {
+		return 0
+	}
+	return want
+}
+
+// thinkingConfig 决定这次请求怎么表达「思考强度」。
+//
+// 三个旋钮各管一件事，互不代替：
+//   - ThinkingMode：thinking.type（disabled / enabled / adaptive / between_tools），留空则推导；
+//   - ThinkingBudget：thinking.budget_tokens，只对 enabled 有意义；
+//   - Effort：output_config.effort，新版模型用它表达深度，留空则跟强度走。
+func (c *AnthropicClient) thinkingConfig(reqLevel string, maxTokens int) (*anThinking, *anOutputConfig) {
+	level := normalizeLevel(reqLevel)
+	if level == "" {
+		level = normalizeLevel(c.Reasoning)
+	}
+
+	// 模式：显式配置优先，否则由强度推导。
+	mode := strings.ToLower(strings.TrimSpace(c.ThinkingMode))
+	if mode == "" {
+		switch level {
+		case "":
+			return nil, nil
+		case "adaptive", "between_tools":
+			// 这两种是模式语义，旧代码把它们当成强度值存，这里兼容回来。
+			mode = level
+		case "none":
+			mode = "disabled"
+		case "off":
+			return nil, nil
+		default:
+			mode = "enabled"
+		}
+	}
+
+	switch mode {
+	case "disabled":
+		// 显式关闭：只发 disabled，不回吐 effort。
+		return &anThinking{Type: "disabled"}, nil
+	case "adaptive", "between_tools":
+		// 预算交给模型；effort 与它不冲突，可以一并下发。
+		return &anThinking{Type: mode}, c.effortConfig(level)
+	}
+
+	// enabled：必须有合法预算。显式预算优先，否则按强度推导。
+	budget := c.ThinkingBudget
+	if budget <= 0 {
+		budget = c.reasoningBudget(level, maxTokens)
+	}
+	if budget <= 0 {
+		// 用户显式选了 enabled 但既没填预算、强度也是关闭的：
+		// 给一个中性默认值，而不是默默什么都不发（那会让开关看起来失灵）。
+		budget = 4096
+	}
+	if budget > 0 && maxTokens > 0 && budget >= maxTokens {
+		budget = maxTokens - 512
+	}
+	if budget < 1024 {
+		// 放不下最小预算——宁可不开，也不要发一个非法的 budget。
+		return nil, nil
+	}
+	return &anThinking{Type: "enabled", BudgetTokens: budget}, c.effortConfig(level)
+}
+
+// effortConfig 返回 output_config；显式配置优先，否则按强度推导。
+func (c *AnthropicClient) effortConfig(level string) *anOutputConfig {
+	if v := strings.ToLower(strings.TrimSpace(c.Effort)); v != "" {
+		if anthropicEfforts[v] {
+			return &anOutputConfig{Effort: v}
+		}
+		return nil
+	}
+	if anthropicEfforts[level] {
+		return &anOutputConfig{Effort: level}
+	}
+	return nil
+}
+
+// anthropicEfforts 是 Anthropic output_config.effort 的官方枚举。
+// 见 anthropic-sdk-python 的 OutputConfigParam.effort：low / medium / high / xhigh / max。
+var anthropicEfforts = map[string]bool{
+	"low": true, "medium": true, "high": true, "xhigh": true, "max": true,
+}
+
+// normalizeLevel 归一化任意写法到小写标准值；不认识就返回空。
+func normalizeLevel(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	switch v {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max",
+		"adaptive", "between_tools":
+		return v
+	}
+	return ""
+}
+
+func (c *AnthropicClient) do(ctx context.Context, payload []byte) (*http.Response, error) {
 	url := c.BaseURL
 	if strings.HasSuffix(url, "/messages") {
 		// 已完整
@@ -233,7 +424,10 @@ func (c *AnthropicClient) do(payload []byte) (*http.Response, error) {
 	} else {
 		url += "/v1/messages"
 	}
-	hreq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(payload))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}

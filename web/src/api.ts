@@ -1,5 +1,6 @@
 import type {
   Appraisal,
+  Attachment,
   ChatMessage,
   ConfigView,
   GraphData,
@@ -10,6 +11,8 @@ import type {
   MindView,
   Session,
   AgentEvent,
+  LiveSnapshot,
+  ModelListResult,
 } from './types'
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -35,11 +38,25 @@ export const api = {
   getConfig: () => req<ConfigView>('/api/config'),
   putConfig: (patch: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/config', { method: 'PUT', body: JSON.stringify(patch) }),
-  testConfig: () =>
-    req<{ ok: boolean; error?: string; reply?: string; model?: string; elapsed?: string }>(
-      '/api/config/test',
-      { method: 'POST' },
-    ),
+  testConfig: (target: 'chat' | 'fast' = 'chat') =>
+    req<{
+      ok: boolean
+      target?: string
+      error?: string
+      reply?: string
+      model?: string
+      base_url?: string
+      elapsed?: string
+    }>(`/api/config/test?target=${target}`, { method: 'POST' }),
+  // 远端模型列表：按 target 用对应那套协议/地址/Key；q 做模糊过滤。
+  listModels: (opts: { target?: 'chat' | 'fast'; q?: string; base_url?: string; protocol?: string } = {}) => {
+    const p = new URLSearchParams()
+    p.set('target', opts.target || 'chat')
+    if (opts.q) p.set('q', opts.q)
+    if (opts.base_url) p.set('base_url', opts.base_url)
+    if (opts.protocol) p.set('protocol', opts.protocol)
+    return req<ModelListResult>(`/api/models?${p.toString()}`)
+  },
 
   // 会话
   listSessions: () => req<Session[]>('/api/sessions'),
@@ -47,17 +64,37 @@ export const api = {
     req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ title }) }),
   getSession: (id: string) =>
     req<{ session: Session; messages: ChatMessage[] }>(`/api/sessions/${id}`),
+  // 进行中快照：刷新 / 切会话 / WS 重连后用它把「跑到一半」的界面接回来。
+  getLive: (sessionId: string) =>
+    req<LiveSnapshot>(`/api/live?session_id=${encodeURIComponent(sessionId)}`),
   renameSession: (id: string, title: string) =>
     req<{ ok: boolean }>(`/api/sessions/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   deleteSession: (id: string) =>
     req<{ ok: boolean }>(`/api/sessions/${id}`, { method: 'DELETE' }),
 
-  // 聊天（异步受理，结果走 WS）
-  chat: (sessionId: string, message: string) =>
+  // 聊天（异步受理，结果走 WS）。
+  // attachments 只传元数据，文件内容已在 /api/uploads 落盘，由模型按模态自己读。
+  chat: (sessionId: string, message: string, attachments: Attachment[] = []) =>
     req<{ ok: boolean; session_id: string }>('/api/chat', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, message }),
+      body: JSON.stringify({ session_id: sessionId, message, attachments }),
     }),
+
+  // 上传附件：返回元数据（名字/类型/大小/服务端路径），不含文件内容。
+  upload: async (file: File | Blob, name?: string): Promise<Attachment> => {
+    const fd = new FormData()
+    fd.append('file', file, name || (file as File).name || 'attachment')
+    const res = await fetch('/api/uploads', { method: 'POST', body: fd })
+    const text = await res.text()
+    let body: any = null
+    try {
+      body = text ? JSON.parse(text) : null
+    } catch {
+      body = text
+    }
+    if (!res.ok) throw new Error(body?.error || `上传失败 (${res.status})`)
+    return body as Attachment
+  },
 
   // 内在世界
   getMind: () => req<MindView>('/api/mind'),

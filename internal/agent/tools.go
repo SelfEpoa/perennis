@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jarvis-agent/jarvis/internal/config"
 	"github.com/jarvis-agent/jarvis/internal/llm"
 	"github.com/jarvis-agent/jarvis/internal/memory"
 	"github.com/jarvis-agent/jarvis/internal/store"
@@ -19,12 +20,26 @@ type ToolDeps struct {
 	Mem     *memory.Engine
 	DB      *store.DB
 	Session string
+	// UploadsDir 是本服务对浏览器暴露的文件目录（<data_dir>/uploads）。
+	// 主动分享的资源会落到这里，因为浏览器只能访问这个目录下的文件。
+	UploadsDir string
+	// DataDir 是数据目录；bash 的完整输出（截断时）落在这里的 bash-out/。
+	DataDir string
 }
 
 // ToolImpl 是可执行工具的完整定义。
 type ToolImpl struct {
 	Def llm.Tool
 	Run func(ctx context.Context, args json.RawMessage) (string, error)
+	// Attach 用于「模态工具」：成功时返回一个媒体块（注入上下文，且不向模型返回任何文本），
+	// 失败时返回一段说明文本（作为普通工具结果返回，不注入媒体，也不报错）。
+	//
+	// 两个返回值的含义：(block, failureText)。block 非 nil 表示成功。
+	Attach func(ctx context.Context, args json.RawMessage) (*llm.Block, string)
+	// Share 是 Attach 的反方向：不是把用户给的东西读进来，而是把贾维斯自己找到的
+	// 东西（一张图、一段音频、一个网页、一个文件）交给用户看。
+	// 成功后返回一份可展示的资源，前端渲染成卡片；失败返回说明文本（同样不报错）。
+	Share func(ctx context.Context, args json.RawMessage) (*store.Share, string)
 }
 
 func schema(v any) json.RawMessage {
@@ -33,7 +48,9 @@ func schema(v any) json.RawMessage {
 }
 
 // BuildTools 返回本轮可用的工具列表。
-func BuildTools(d ToolDeps) []ToolImpl {
+//
+// toolsCfg.EnableBash 打开命令执行；cfg.Chat.Modalities 决定注册哪些模态工具。
+func BuildTools(d ToolDeps, toolsCfg config.ToolsConfig, modalities []string) []ToolImpl {
 	tools := []ToolImpl{
 		{
 			Def: llm.Tool{
@@ -245,6 +262,14 @@ func BuildTools(d ToolDeps) []ToolImpl {
 					s.Total, s.Archived, s.Entities, s.Edges, s.Links, strings.Join(kinds, "，")), nil
 			},
 		},
+	}
+
+	// 模态工具与 bash：按用户配置注册。
+	tools = append(tools, buildMediaTools(modalities)...)
+	// 分享是反方向的能力，不依赖模型自身模态——只要能找到资源就能分享。
+	tools = append(tools, shareTool(d.UploadsDir))
+	if toolsCfg.EnableBash {
+		tools = append(tools, bashTool(toolsCfg, d.DataDir))
 	}
 	return tools
 }

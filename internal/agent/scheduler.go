@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jarvis-agent/jarvis/internal/config"
@@ -25,7 +27,9 @@ type Scheduler struct {
 	mem   *memory.Engine
 	mind  *mind.Repo
 
-	stop chan struct{}
+	stop     chan struct{}
+	stopOnce sync.Once
+	started  atomic.Bool
 }
 
 func NewScheduler(cfg *config.Config, a *Agent, db *store.DB, mem *memory.Engine, mr *mind.Repo) *Scheduler {
@@ -36,10 +40,21 @@ func (s *Scheduler) Start() {
 	if !s.cfg.Proactive.Enabled {
 		return
 	}
+	// 重复 Start 会多出一个永远不退出的协程，每次保存配置就多一个。
+	if !s.started.CompareAndSwap(false, true) {
+		return
+	}
 	go s.loop()
 }
 
-func (s *Scheduler) Stop() { close(s.stop) }
+// Stop 可以重复调用。
+//
+// 原来直接 close(s.stop)：保存设置会停一次旧的，进程退出时 main 又停一次
+// （旧的一直持有同一个 channel），于是 `panic: close of closed channel`
+// 直接把进程干掉——日志里 03:48:10 那次就是。
+func (s *Scheduler) Stop() {
+	s.stopOnce.Do(func() { close(s.stop) })
+}
 
 func (s *Scheduler) loop() {
 	// 启动后先等一会儿，避免用户刚打开就主动说话。

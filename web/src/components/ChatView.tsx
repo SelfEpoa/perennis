@@ -1,6 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { ChatMessage, ToolEvent, Appraisal, TraceItem } from '../types'
+import type { Attachment, ChatMessage, ToolEvent, Appraisal, TraceItem } from '../types'
 import { STAGE_LABEL, fmtTime } from '../utils'
+import { api } from '../api'
+import { message, Tooltip } from 'antd'
+import { MessageAttachments, PendingChip } from './AttachmentView'
+import ShareCards from './ShareCards'
 import {
   LoadingOutlined,
   ArrowDownOutlined,
@@ -11,6 +15,12 @@ import {
   BulbOutlined,
   ToolOutlined,
   ThunderboltFilled,
+  PaperClipOutlined,
+  FileImageOutlined,
+  AudioOutlined,
+  VideoCameraOutlined,
+  FileOutlined,
+  MessageOutlined,
 } from '@ant-design/icons'
 import { Markdown } from './Markdown'
 
@@ -29,7 +39,7 @@ interface Props {
   name: string
   thinking: boolean
   hasKey: boolean
-  onSend: (text: string) => void
+  onSend: (text: string, attachments?: Attachment[]) => void
 }
 
 const SUGGESTS = [
@@ -72,6 +82,10 @@ function parseThought(raw: string): TraceStep[] {
 export default function ChatView({ messages, live, name, thinking, hasKey, onSend }: Props) {
   const [input, setInput] = useState('')
   const [showJump, setShowJump] = useState(false)
+  // 待发送附件：只存元数据，文件本体已经由 /api/uploads 落盘。
+  const [atts, setAtts] = useState<Attachment[]>([])
+  const [uploading, setUploading] = useState(0)
+  const fileRef = useRef<HTMLInputElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const stickBottom = useRef(true)
@@ -128,15 +142,59 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
 
   function submit() {
     const t = input.trim()
-    if (!t || thinking) return
-    onSend(t)
+    if ((!t && atts.length === 0) || thinking || uploading > 0) return
+    onSend(t, atts)
     setInput('')
+    setAtts([])
   }
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       submit()
+    }
+  }
+
+  /** 把一批文件上传成元数据。只上传、不读内容，返回的都是 name/mime/size/path。 */
+  async function addFiles(files: File[]) {
+    if (files.length === 0) return
+    const room = Math.max(0, 16 - atts.length)
+    const picked = files.slice(0, room)
+    if (files.length > room) {
+      message.warning(`一次最多附 16 个文件，已忽略多余的 ${files.length - room} 个`)
+    }
+    setUploading((n) => n + picked.length)
+    for (const f of picked) {
+      try {
+        const meta = await api.upload(f, f.name)
+        setAtts((prev) => [...prev, meta])
+      } catch (e) {
+        message.error(`${f.name} 上传失败：${String(e)}`)
+      } finally {
+        setUploading((n) => n - 1)
+      }
+    }
+  }
+
+  function onPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    // 截图粘贴（浏览器会给 image/png 的 File）与直接粘贴文件都走这里。
+    const items = e.clipboardData?.items
+    if (!items) return
+    const files: File[] = []
+    for (const it of items) {
+      if (it.kind !== 'file') continue
+      const f = it.getAsFile()
+      if (f) {
+        // 截图没有文件名，给个能看出是粘贴件的时间戳名字。
+        const named = f.name && f.name !== 'image.png'
+          ? f
+          : new File([f], `粘贴-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${extOf(f.type)}`, { type: f.type })
+        files.push(named)
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault()
+      void addFiles(files)
     }
   }
 
@@ -168,13 +226,51 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
       </div>
 
       <div className="composer">
+        {(atts.length > 0 || uploading > 0) && (
+          <div className="attach-strip">
+            {atts.map((a, i) => (
+              <PendingChip
+                key={a.url || a.path || a.name + i}
+                a={a}
+                onRemove={() => setAtts((prev) => prev.filter((_, j) => j !== i))}
+              />
+            ))}
+            {uploading > 0 && (
+              <div className="attach-chip attach-loading">
+                <LoadingOutlined /> <span>上传中 {uploading}</span>
+              </div>
+            )}
+          </div>
+        )}
         <div className="composer-inner">
+          <input
+            ref={fileRef}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const fs = Array.from(e.target.files || [])
+              e.target.value = ''
+              void addFiles(fs)
+            }}
+          />
+          <Tooltip title="上传文件（只发元数据，内容由我按自己的能力去读）">
+            <button
+              className="attach-btn"
+              onClick={() => fileRef.current?.click()}
+              disabled={thinking || atts.length >= 16}
+              aria-label="上传文件"
+            >
+              <PaperClipOutlined />
+            </button>
+          </Tooltip>
           <textarea
             ref={taRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={onKeyDown}
-            placeholder={thinking ? `${name} 还在回应…` : `给 ${name} 发消息`}
+            onPaste={onPaste}
+            placeholder={thinking ? `${name} 还在回应…` : `给 ${name} 发消息，可粘贴图片`}
             rows={1}
             enterKeyHint="send"
             disabled={thinking && !input}
@@ -182,7 +278,7 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
           <button
             className="send-btn"
             onClick={submit}
-            disabled={!input.trim() || thinking}
+            disabled={(!input.trim() && atts.length === 0) || thinking || uploading > 0}
             aria-label="发送"
             title="Enter 发送"
           >
@@ -190,8 +286,8 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
           </button>
         </div>
         <div className="composer-hint">
-          <span>Enter 发送 · Shift+Enter 换行</span>
-          <span>{name} 会记住你说过的每一件重要的事</span>
+          <span>Enter 发送 · Shift+Enter 换行 · 可直接粘贴图片</span>
+          <span>附件只发元数据，{name} 按自己支持的模态去读取</span>
         </div>
       </div>
     </>
@@ -200,8 +296,21 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
 
 /* ---------------- 空状态 ---------------- */
 
-function EmptyState({ onPick, hasKey }: { onPick: (t: string) => void; hasKey: boolean }) {
-  return (
+/** 从 MIME 推一个扩展名，用于给粘贴的截图命名。 */
+function extOf(mime: string): string {
+  const m = (mime || '').toLowerCase()
+  if (m.includes('png')) return 'png'
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg'
+  if (m.includes('webp')) return 'webp'
+  if (m.includes('gif')) return 'gif'
+  if (m.includes('wav')) return 'wav'
+  if (m.includes('mpeg') || m.includes('mp3')) return 'mp3'
+  if (m.includes('mp4')) return 'mp4'
+  if (m.includes('webm')) return 'webm'
+  return 'bin'
+}
+
+function EmptyState({ onPick, hasKey }: { onPick: (t: string) => void; hasKey: boolean }) {  return (
     <div className="empty-state">
       <div className="core">
         <div className="core-ring" />
@@ -237,6 +346,7 @@ function MessageRow({ m, name }: { m: ChatMessage; name: string }) {
     return (
       <div className="turn turn-user">
         <div className="bubble-user">{m.content}</div>
+        {(m.attachments?.length ?? 0) > 0 && <MessageAttachments items={m.attachments!} />}
         <div className="meta-user">{fmtTime(m.created_at)}</div>
       </div>
     )
@@ -285,6 +395,7 @@ function MessageRow({ m, name }: { m: ChatMessage; name: string }) {
         )}
 
         <AssistantBody text={m.content} />
+        {(m.shares?.length ?? 0) > 0 && <ShareCards items={m.shares!} />}
       </div>
     </div>
   )

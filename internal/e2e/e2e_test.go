@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -740,4 +742,170 @@ func TestProactiveViaAPI(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatal("主动开口未产生消息")
+}
+
+// ---- bash 工具的端到端证据 ----
+//
+// 单元测试只能证明「直接调用 shell.Run 能跑」，证明不了「模型经过 /api/chat
+// 让它跑时真的跑起来了」。这条用例走完整链路：/api/chat → agent 工具循环 →
+// bash 工具 → internal/shell → 真实进程 → 结果回填给模型 → 落库。
+// 因此它会在当前主机上真的起一个 shell。
+
+// bashMock 第一次返回 bash 的 tool_call，之后把工具结果原样说出来。
+func bashMock(t *testing.T) (*httptest.Server, *int32) {
+	t.Helper()
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := systemOf(body)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+
+		if strings.Contains(sys, "内在认知模块") {
+			e2eStreamText(w, `{"emotion_delta":{"valence":0,"arousal":0,"dominance":0},"salience":0.2,"engaged":true}`)
+			return
+		}
+		if strings.Contains(sys, "记忆编码器") {
+			e2eStreamText(w, `{"memories":[]}`)
+			return
+		}
+		if strings.Contains(sys, "记忆巩固") {
+			e2eStreamText(w, `{"reflections":[],"merge_ids":[],"forget_ids":[],"summary":""}`)
+			return
+		}
+
+		if atomic.AddInt32(&n, 1) == 1 {
+			e2eStreamToolCall(w, "call_bash", "bash", `{"command":"echo jarvis-bash-e2e; exit 5"}`)
+			return
+		}
+		e2eStreamText(w, "命令跑完了。")
+	}))
+	return srv, &n
+}
+
+func systemOf(body map[string]any) string {
+	msgs, _ := body["messages"].([]any)
+	for _, x := range msgs {
+		if mm, ok := x.(map[string]any); ok && mm["role"] == "system" {
+			if s, ok := mm["content"].(string); ok {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func e2eStreamText(w http.ResponseWriter, text string) {
+	enc := json.NewEncoder(w)
+	for i := 0; i < len(text); i += 20 {
+		end := i + 20
+		if end > len(text) {
+			end = len(text)
+		}
+		fmt.Fprint(w, "data: ")
+		_ = enc.Encode(map[string]any{"choices": []map[string]any{{"delta": map[string]any{"content": text[i:end]}}}})
+		fmt.Fprint(w, "\n")
+	}
+	fmt.Fprint(w, "data: [DONE]\n\n")
+}
+
+func e2eStreamToolCall(w http.ResponseWriter, id, name, args string) {
+	enc := json.NewEncoder(w)
+	fmt.Fprint(w, "data: ")
+	_ = enc.Encode(map[string]any{"choices": []map[string]any{{"delta": map[string]any{
+		"tool_calls": []map[string]any{{
+			"index": 0, "id": id, "type": "function",
+			"function": map[string]any{"name": name, "arguments": args},
+		}},
+	}}}})
+	fmt.Fprint(w, "\n")
+	fmt.Fprint(w, "data: ")
+	_ = enc.Encode(map[string]any{"choices": []map[string]any{{"delta": map[string]any{},
+		"finish_reason": "tool_calls"}}})
+	fmt.Fprint(w, "\n")
+	fmt.Fprint(w, "data: [DONE]\n\n")
+}
+
+func TestBashToolThroughChatAPI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("用例里的命令是 POSIX 写法（echo/exit），Windows 上语法不同")
+	}
+	llmSrv, calls := bashMock(t)
+	defer llmSrv.Close()
+
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mem, _ := memory.NewEngine(db, nil, memory.Config{MaxCore: 5})
+	repo := mind.NewRepo(db)
+
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.Chat.BaseURL = llmSrv.URL
+	cfg.Chat.APIKey = "test-key"
+	cfg.Chat.Model = "mock"
+	cfg.Chat.TimeoutSecs = 30
+	cfg.Fast = cfg.Chat
+	cfg.Proactive.Enabled = false
+	cfg.Memory.ConsolidateEvery = 1000
+	cfg.Tools.EnableBash = true
+
+	hub := server.NewHub()
+	ag := agent.New(cfg, db, mem, repo)
+	ag.SetEmitter(hub.Emit)
+	sch := agent.NewScheduler(cfg, ag, db, mem, repo)
+	s := server.New(cfg, db, mem, repo, ag, sch, hub, nil)
+	httpSrv := httptest.NewServer(s.Handler())
+	defer httpSrv.Close()
+
+	h := &harness{base: httpSrv.URL, db: db, mem: mem, ag: ag, srv: httpSrv}
+
+	var sess map[string]any
+	h.post(t, "/api/sessions", map[string]string{"title": "bash"}, &sess)
+	sid, _ := sess["id"].(string)
+	h.post(t, "/api/chat", map[string]string{
+		"session_id": sid, "message": "帮我在终端里跑一条命令看看",
+	}, nil)
+
+	msgs := h.waitTurn(t, sid, 1)
+
+	// 模型必须被真的叫了两次（发 tool_call + 看结果后收尾）
+	if got := atomic.LoadInt32(calls); got < 2 {
+		t.Fatalf("模型只被调用 %d 次，工具循环没有跑起来", got)
+	}
+
+	// 会话里必须留下工具调用记录，且内容是真实执行的结果。
+	// 工具结果落在消息的 tools[] 里（blocks 只存正文/附件）。
+	want := []string{"jarvis-bash-e2e", "exit=5", "shell="}
+	var found bool
+	for _, m := range msgs {
+		tools, _ := m["tools"].([]any)
+		for _, x := range tools {
+			tm, _ := x.(map[string]any)
+			if tm["name"] != "bash" {
+				continue
+			}
+			res, _ := tm["result"].(string)
+			ok := true
+			for _, w := range want {
+				if !strings.Contains(res, w) {
+					ok = false
+				}
+			}
+			if ok {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("没有找到 bash 的真实执行结果（应含 %v）：%v", want, msgs)
+	}
+	if !found {
+		t.Fatalf("没有找到 bash 的 tool_result（应含 jarvis-bash-e2e 与 exit=5）：%v", msgs)
+	}
 }

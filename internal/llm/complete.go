@@ -12,24 +12,13 @@ import (
 // 用于内心评估、记忆抽取等结构化任务。
 func CompleteJSON(ctx context.Context, c Client, req Request, out any) error {
 	req.JSONMode = true
-	type result struct {
-		resp *Response
-		err  error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		resp, err := c.Stream(req, nil)
-		ch <- result{resp, err}
-	}()
-	var resp *Response
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case r := <-ch:
-		if r.err != nil {
-			return r.err
-		}
-		resp = r.resp
+	// ctx 直接传给 Stream：以前这里是起一个 goroutine 再 select，
+	// 但请求本身并不受 ctx 控制（HTTP 层用的是 context.Background），
+	// 于是 ctx 超时后这个 goroutine 还会一直跑到上游返回为止，
+	// 白白占着连接和额度。
+	resp, err := c.Stream(ctx, req, nil)
+	if err != nil {
+		return err
 	}
 	text := resp.Message.PlainText()
 	raw := extractJSON(text)
@@ -44,24 +33,11 @@ func CompleteJSON(ctx context.Context, c Client, req Request, out any) error {
 
 // CompleteText 发送一次请求（不流式），返回纯文本。
 func CompleteText(ctx context.Context, c Client, req Request) (string, error) {
-	type result struct {
-		resp *Response
-		err  error
+	resp, err := c.Stream(ctx, req, nil)
+	if err != nil {
+		return "", err
 	}
-	ch := make(chan result, 1)
-	go func() {
-		resp, err := c.Stream(req, nil)
-		ch <- result{resp, err}
-	}()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case r := <-ch:
-		if r.err != nil {
-			return "", r.err
-		}
-		return strings.TrimSpace(r.resp.Message.PlainText()), nil
-	}
+	return strings.TrimSpace(resp.Message.PlainText()), nil
 }
 
 // extractJSON 从可能包含 markdown 围栏或前后缀说明的文本中提取 JSON 主体。

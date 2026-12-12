@@ -16,6 +16,7 @@ import { api, connectWS } from './api'
 import type {
   AgentEvent,
   Appraisal,
+  Attachment,
   ChatMessage,
   ConfigView,
   MemoryStats,
@@ -132,12 +133,36 @@ export default function App() {
 
   async function openSession(id: string) {
     setCurrent(id)
+    currentRef.current = id
     setLive(emptyLive())
     try {
       const { messages } = await api.getSession(id)
       setMessages(messages || [])
     } catch (e) {
       message.error(String(e))
+      return
+    }
+    // 这个会话可能还在跑（刷新 / 切走又切回）。服务端保留了一份进行中快照，
+    // 拿回来就能把思考过程、已生成的正文、工具轨迹一次性接上，
+    // 否则界面会显示成空闲——这正是「后端还在处理，前端却不动了」的根因。
+    await restoreLive(id)
+  }
+
+  /** 从服务端拉一次进行中快照并还原到界面。 */
+  async function restoreLive(id: string) {
+    try {
+      const snap = await api.getLive(id)
+      if (!snap?.running || currentRef.current !== id) return
+      setLive({
+        thinking: true,
+        thoughts: snap.thoughts || [],
+        recalled: (snap.recalled || []).map((m) => ({ id: m.id, content: m.content, kind: m.kind })),
+        tools: snap.tools || [],
+        draft: snap.draft || '',
+        appraisal: null,
+      })
+    } catch {
+      /* 快照拉不到不算错，界面按空闲处理 */
     }
   }
 
@@ -153,15 +178,29 @@ export default function App() {
 
   // ---------- WebSocket ----------
   useEffect(() => {
-    const stop = connectWS(handleEvent, setWsStatus)
+    const stop = connectWS(handleEvent, (st) => {
+      setWsStatus(st)
+      // 断线期间发生的事都丢了。重连成功后补一次快照，
+      // 这样「页面开着但网断了」回来也能看到还在跑的这一轮。
+      if (st === 'open' && currentRef.current) void restoreLive(currentRef.current)
+    })
     return stop
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   function handleEvent(ev: AgentEvent) {
+    // 事件带了会话归属。不是当前会话的直接丢弃——否则切到别的会话后，
+    // 后台那一轮的 token/tool/done 会渲染到眼前这个会话里。
+    if (ev.session && currentRef.current && ev.session !== currentRef.current) {
+      // done / error 需要清理全局状态（后台那轮确实结束了），但不碰消息列表。
+      if (ev.type === 'done' || ev.type === 'error') {
+        api.listSessions().then(setSessions).catch(() => {})
+      }
+      return
+    }
     switch (ev.type) {
       case 'user': {
-        const { id, content, seq, proactive } = ev.data
+        const { id, content, seq, proactive, attachments } = ev.data
         setMessages((prev) => {
           if (prev.some((m) => m.id === id)) return prev
           // 避免与发送时的乐观渲染重复：若存在同内容且 id 以 tmp- 开头的占位消息，
@@ -171,7 +210,7 @@ export default function App() {
           )
           const real = {
             id,
-            session_id: currentRef.current,
+            session_id: ev.session || currentRef.current,
             role: proactive ? 'system' : 'user',
             content,
             thought: '',
@@ -180,6 +219,7 @@ export default function App() {
             tokens_in: 0,
             tokens_out: 0,
             proactive,
+            attachments: attachments ?? [],
           } as ChatMessage
           if (tmpIdx >= 0) {
             const next = [...prev]
@@ -253,6 +293,7 @@ export default function App() {
               // 带上本回合的内心独白与工具轨迹，刚生成的消息也能展开看推理过程
               thought: final.thought || '',
               tools: final.tools || [],
+              shares: final.shares || [],
               created_at: Date.now() / 1000,
               seq: prev.length + 1,
               tokens_in: final.usage?.prompt_tokens || 0,
@@ -276,9 +317,9 @@ export default function App() {
   }
 
   // ---------- 发送 ----------
-  async function send(text: string) {
+  async function send(text: string, attachments: Attachment[] = []) {
     const t = text.trim()
-    if (!t) return
+    if (!t && attachments.length === 0) return
     if (!config?.has_key) {
       message.warning('还没有配置模型 API Key，请先在「设置」里填写')
       setTab('settings')
@@ -288,7 +329,7 @@ export default function App() {
 
     let sid = current
     if (!sid) {
-      const s = await api.createSession(t.slice(0, 20))
+      const s = await api.createSession((t || attachments[0]?.name || '新对话').slice(0, 20))
       setSessions((prev) => [s, ...prev])
       sid = s.id
       setCurrent(sid)
@@ -308,11 +349,12 @@ export default function App() {
         tokens_in: 0,
         tokens_out: 0,
         proactive: false,
+        attachments,
       },
     ])
     setLive({ ...emptyLive(), thinking: true })
     try {
-      await api.chat(sid, t)
+      await api.chat(sid, t, attachments)
     } catch (e) {
       setLive(emptyLive())
       setMessages((prev) => prev.filter((m) => m.id !== tmpId))

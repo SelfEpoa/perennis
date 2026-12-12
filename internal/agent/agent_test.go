@@ -7,7 +7,10 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +31,9 @@ type mockLLM struct {
 	requests []map[string]any
 	// respond 接收解析后的请求体，返回要流式输出的文本。
 	respond func(req map[string]any) string
+	// cutAfter 返回 >0 时，写到第 n 个块就强行断连（模拟上游中途挂掉）。
+	// 返回 0 表示正常写完。
+	cutAfter func(req map[string]any) int
 }
 
 func (m *mockLLM) handler() http.HandlerFunc {
@@ -43,12 +49,29 @@ func (m *mockLLM) handler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
 		enc := json.NewEncoder(w)
-		for _, part := range chunkString(text, 12) {
+		parts := chunkString(text, 12)
+		cut := 0
+		if m.cutAfter != nil {
+			cut = m.cutAfter(body)
+		}
+		for i, part := range parts {
+			if cut > 0 && i >= cut {
+				// 真的断 TCP：只写一半然后 stop，客户端会看到 unexpected EOF。
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+					}
+				}
+				return
+			}
 			fmt.Fprintf(w, "data: ")
 			_ = enc.Encode(map[string]any{
 				"choices": []map[string]any{{"delta": map[string]any{"content": part}}},
 			})
 			fmt.Fprint(w, "\n")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}
@@ -445,7 +468,7 @@ func TestBuildHistoryMergesSameRole(t *testing.T) {
 		{Role: "user", Content: "b"},
 		{Role: "assistant", Content: "c"},
 	}
-	out := buildHistory(msgs, "贾维斯")
+	out := buildHistory(msgs, "贾维斯", nil)
 	if len(out) != 2 {
 		t.Fatalf("相邻同角色应合并，实际 %d 条", len(out))
 	}
@@ -820,5 +843,379 @@ func TestReasoningStreamedPerRuneIsStoredAsOneParagraph(t *testing.T) {
 		if len([]rune(l)) < 10 {
 			t.Errorf("推理被切成碎行 %q:\n%s", l, reasonBlocks[0])
 		}
+	}
+}
+
+// TestMaxRoundsExhaustedStillGetsClosingTurn 覆盖「干到一半自己停了」这个 bug。
+//
+// 旧实现：轮数用尽时把 toolDefs 置空就退出循环，模型没有再被调用一次，
+// 落库的助手消息 content 为空，用户看到的是一个空白气泡。
+// 新实现：多跑一轮不带工具的收尾请求，且它一定会被调用到。
+func TestMaxRoundsExhaustedStillGetsClosingTurn(t *testing.T) {
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := systemOf(body)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		if strings.Contains(sys, "内在认知模块") {
+			streamText(w, `{"emotion_delta":{"valence":0,"arousal":0,"dominance":0},"salience":0.2,"engaged":true}`)
+			return
+		}
+		if strings.Contains(sys, "记忆编码器") {
+			streamText(w, `{"memories":[]}`)
+			return
+		}
+		idx := int(atomic.AddInt32(&n, 1))
+		// 收尾轮（不带 tools）必须能识别出来：只有那一轮才允许出正文。
+		if _, hasTools := body["tools"]; !hasTools {
+			streamText(w, "我把能做的都做完了，结论是这些。")
+			return
+		}
+		// 其余每一轮都坚持要调工具，直到轮数用尽。
+		streamToolCall(w, fmt.Sprintf("call_%d", idx), "calculate", `{"expression":"1+1"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mem, err := memory.NewEngine(db, nil, memory.Config{MaxCore: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := mind.NewRepo(db)
+
+	cfg := config.Default()
+	cfg.Chat.BaseURL = srv.URL
+	cfg.Chat.APIKey = "k"
+	cfg.Chat.Model = "mock"
+	cfg.Chat.MaxTokens = 512
+	cfg.Chat.TimeoutSecs = 20
+	cfg.Chat.MaxRounds = 2 // 只允许两轮工具，逼它尽快用尽
+	cfg.Fast = cfg.Chat
+	cfg.Memory.ConsolidateEvery = 1000
+
+	a := New(cfg, db, mem, repo)
+	sess, _ := db.CreateSession(context.Background(), "轮数")
+	if err := a.Turn(context.Background(), TurnRequest{SessionID: sess.ID, Text: "一直跑工具"}); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+
+	msgs, _ := db.Messages(context.Background(), sess.ID, 10)
+	last := msgs[len(msgs)-1]
+	if strings.TrimSpace(last.Content) == "" {
+		t.Fatalf("轮数用尽后助手消息不能是空白，thought=%q", last.Thought)
+	}
+	if !strings.Contains(last.Content, "结论是这些") {
+		t.Errorf("应该用收尾轮的回答，实际: %q", last.Content)
+	}
+	// 2 轮工具 + 1 轮收尾 = 3 次主模型调用（外加 2 次内部评估，但那走别的 system）。
+	if got := atomic.LoadInt32(&n); got != 3 {
+		t.Errorf("主模型应被调用 3 次（2 工具 + 1 收尾），实际 %d", got)
+	}
+}
+
+// TestEmptyReplyFallsBackToSummary 覆盖「模型把工具跑完却一句话没说」。
+func TestEmptyReplyFallsBackToSummary(t *testing.T) {
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := systemOf(body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		if strings.Contains(sys, "内在认知模块") {
+			streamText(w, `{"emotion_delta":{"valence":0,"arousal":0,"dominance":0},"salience":0.2,"engaged":true}`)
+			return
+		}
+		if strings.Contains(sys, "记忆编码器") {
+			streamText(w, `{"memories":[]}`)
+			return
+		}
+		idx := int(atomic.AddInt32(&n, 1))
+		if idx == 1 {
+			streamToolCall(w, "c1", "calculate", `{"expression":"2+2"}`)
+			return
+		}
+		// 之后一律只回空白——模拟「干活干完就不说话了」
+		streamText(w, "")
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mem, err := memory.NewEngine(db, nil, memory.Config{MaxCore: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Chat.BaseURL = srv.URL
+	cfg.Chat.APIKey = "k"
+	cfg.Chat.Model = "mock"
+	cfg.Chat.TimeoutSecs = 20
+	cfg.Chat.MaxRounds = 3
+	cfg.Fast = cfg.Chat
+	cfg.Memory.ConsolidateEvery = 1000
+
+	a := New(cfg, db, mem, mind.NewRepo(db))
+	sess, _ := db.CreateSession(context.Background(), "空回复")
+	if err := a.Turn(context.Background(), TurnRequest{SessionID: sess.ID, Text: "算一下"}); err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	msgs, _ := db.Messages(context.Background(), sess.ID, 10)
+	last := msgs[len(msgs)-1]
+	if strings.TrimSpace(last.Content) == "" {
+		t.Fatal("空回复必须被兜底成一���话，不能是空白")
+	}
+	if !strings.Contains(last.Content, "工具") && !strings.Contains(last.Content, "做完") {
+		t.Errorf("兜底文案应说明做过什么，实际: %q", last.Content)
+	}
+}
+
+// TestLiveSnapshotTracksTurn 覆盖「刷新 / 切会话丢进行中状态」。
+func TestLiveSnapshotTracksTurn(t *testing.T) {
+	release := make(chan struct{})
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sys := systemOf(body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		if strings.Contains(sys, "内在认知模块") {
+			streamText(w, `{"emotion_delta":{"valence":0,"arousal":0,"dominance":0},"salience":0.2,"engaged":true}`)
+			return
+		}
+		if strings.Contains(sys, "记忆编码器") {
+			streamText(w, `{"memories":[]}`)
+			return
+		}
+		atomic.AddInt32(&n, 1)
+		// 先吐半个回答，然后挂住（还没发 [DONE]），好让测试在中途观察快照。
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"正在写一半\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	mem, err := memory.NewEngine(db, nil, memory.Config{MaxCore: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Chat.BaseURL = srv.URL
+	cfg.Chat.APIKey = "k"
+	cfg.Chat.Model = "mock"
+	cfg.Chat.TimeoutSecs = 20
+	cfg.Fast = cfg.Chat
+	cfg.Memory.ConsolidateEvery = 1000
+
+	a := New(cfg, db, mem, mind.NewRepo(db))
+	sess, _ := db.CreateSession(context.Background(), "进行中")
+	done := make(chan error, 1)
+	go func() { done <- a.Turn(context.Background(), TurnRequest{SessionID: sess.ID, Text: "写长一点"}) }()
+
+	// 等到正文开始流入
+	deadline := time.Now().Add(3 * time.Second)
+	var snap LiveSnapshot
+	for time.Now().Before(deadline) {
+		snap = a.Live(sess.ID)
+		if snap.Running && len(snap.Draft) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !snap.Running {
+		var msgs []*store.Message
+		msgs, _ = db.Messages(context.Background(), sess.ID, 10)
+		roles := make([]string, 0, len(msgs))
+		for _, m := range msgs {
+			roles = append(roles, m.Role+":"+m.Content)
+		}
+		t.Fatalf("进行中的回合必须有 running=true 的快照，消息=%v", roles)
+	}
+	if snap.SessionID != sess.ID {
+		t.Errorf("快照会话归属错误: %s", snap.SessionID)
+	}
+	if !strings.Contains(snap.Draft, "正在写一半") {
+		t.Errorf("快照应包含已生成的正文，实际: %q", snap.Draft)
+	}
+	// 另一个会话不该看到这个快照
+	if other := a.Live("另一个会话"); other.Running {
+		t.Error("快照不应泄漏到其它会话")
+	}
+	close(release)
+	release = make(chan struct{}) // 避免 t.Cleanup 重复 close
+	<-done
+	if after := a.Live(sess.ID); after.Running {
+		t.Error("回合结束后快照应清空")
+	}
+}
+
+// TestTurnKeepsPartialReplyWhenUpstreamDies 上游中途挂掉也要落库。
+//
+// 用户报障「执行很久后回复整体消失」，根因有两条：
+//  1. llm 层把 ctx 丢了，6 分钟上限/用户取消都传不到 HTTP，重试被放大到 1+200 次；
+//  2. 失败时 Turn 用**已取消的 ctx** 写库，AppendMessage 直接 context canceled，
+//     于是界面上已经流出来的 token 一个字都没留下来。
+//
+// 这个用例锁住第 2 条：断流后必须有一条助手消息，且带着已经生成的那半句。
+func TestTurnKeepsPartialReplyWhenUpstreamDies(t *testing.T) {
+	mock := &mockLLM{}
+	mock.respond = func(req map[string]any) string {
+		sys := systemOf(req)
+		switch {
+		case strings.Contains(sys, "内在认知模块"):
+			return `{"emotion_delta":{},"salience":0.3,"engaged":true,"interpretation":"随便聊聊"}`
+		case strings.Contains(sys, "记忆编码器"):
+			return `{"memories":[]}`
+		default:
+			return "我先把已经想到的一半说出来，然后这边突然断了。"
+		}
+	}
+	mock.cutAfter = func(req map[string]any) int {
+		if strings.Contains(systemOf(req), "内在认知模块") || strings.Contains(systemOf(req), "记忆编码器") {
+			return 0
+		}
+		return 2 // 主模型吐两个块就断
+	}
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mem, err := memory.NewEngine(db, nil, memory.Config{MaxCore: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Chat.BaseURL = srv.URL
+	cfg.Chat.APIKey = "test-key"
+	cfg.Chat.Model = "mock"
+	cfg.Chat.MaxTokens = 512
+	cfg.Chat.MaxRetries = 2 // 让重试发生，但不要 200 次
+	cfg.Fast = cfg.Chat
+	cfg.Memory.ConsolidateEvery = 1000
+
+	a := New(cfg, db, mem, mind.NewRepo(db))
+	sess, err := db.CreateSession(context.Background(), "断流")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Turn 自己要把错误吃掉并落库；这里允许它返回 err，但消息必须留下。
+	_ = a.Turn(context.Background(), TurnRequest{SessionID: sess.ID, Text: "说点什么"})
+
+	msgs, err := db.Messages(context.Background(), sess.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("断流后仍应有用户+助手两条消息，实际 %d 条", len(msgs))
+	}
+	if msgs[1].Role != "assistant" {
+		t.Fatalf("第二条应为助手消息: %+v", msgs[1])
+	}
+	if strings.TrimSpace(msgs[1].Content) == "" {
+		t.Fatal("助手消息内容不能为空——这正是「回复整体消失」")
+	}
+	if !strings.Contains(msgs[1].Content, "我先把已经想到的一半说出来") {
+		t.Fatalf("已经流出去的内容必须留下，实际: %q", msgs[1].Content)
+	}
+}
+
+// TestBashToolRunsRealCommand bash 工具必须真的在用户环境里跑命令并透传退出码。
+// 这条用例会在当前主机上真实起一个 shell（Linux 上是 ash / sh，Windows 上是 pwsh）。
+func TestBashToolRunsRealCommand(t *testing.T) {
+	tool := bashTool(config.ToolsConfig{EnableBash: true, BashTimeoutSecs: 20}, t.TempDir())
+	out, err := tool.Run(context.Background(), json.RawMessage(`{"command":"echo jarvis-bash-ok; exit 7"}`))
+	if err != nil {
+		t.Fatalf("bash 工具执行失败: %v", err)
+	}
+	if !strings.Contains(out, "jarvis-bash-ok") {
+		t.Fatalf("应包含命令输出，实际: %q", out)
+	}
+	if !strings.Contains(out, "exit=7") {
+		t.Fatalf("应透传退出码 7，实际: %q", out)
+	}
+	// 空命令必须拒绝，不能起一个空 shell。
+	if _, err := tool.Run(context.Background(), json.RawMessage(`{"command":"   "}`)); err == nil {
+		t.Error("空命令应当报错")
+	}
+}
+
+// TestBashToolSpillsLongOutput bash 工具在输出被截断时要把全文落盘，
+// 并把路径交给模型（否则它只会重跑同一条命令）。
+func TestBashToolSpillsLongOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("依赖 POSIX 的 seq")
+	}
+	dir := t.TempDir()
+	tool := bashTool(config.ToolsConfig{EnableBash: true, BashTimeoutSecs: 30}, dir)
+	out, err := tool.Run(context.Background(), json.RawMessage(`{"command":"seq 1 20000"}`))
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if !strings.Contains(out, "输出截断") {
+		t.Fatalf("应提示输出截断：\n%.400s", out)
+	}
+	// 渲染里给出的路径必须真的存在，而且包含被截掉的那部分。
+	m := regexp.MustCompile(`已存到 ([^\s，]+)`).FindStringSubmatch(out)
+	if len(m) != 2 {
+		t.Fatalf("渲染里应给出落盘路径：\n%.400s", out)
+	}
+	body, err := os.ReadFile(m[1])
+	if err != nil {
+		t.Fatalf("落盘文件读不到 %s: %v", m[1], err)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(string(body)), "20000") {
+		t.Fatalf("落盘应是完整输出")
+	}
+}
+
+// TestBashToolRegistrationFollowsConfig 关掉开关后模型就看不到这个工具。
+func TestBashToolRegistrationFollowsConfig(t *testing.T) {
+	deps := ToolDeps{UploadsDir: t.TempDir()}
+	names := func(enabled bool) []string {
+		var got []string
+		for _, tl := range BuildTools(deps, config.ToolsConfig{EnableBash: enabled}, []string{"text"}) {
+			got = append(got, tl.Def.Name)
+		}
+		return got
+	}
+	has := func(list []string, name string) bool {
+		for _, n := range list {
+			if n == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(names(true), "bash") {
+		t.Error("启用后应注册 bash 工具")
+	}
+	if has(names(false), "bash") {
+		t.Error("关闭后不应注册 bash 工具")
 	}
 }

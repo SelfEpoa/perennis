@@ -300,3 +300,364 @@ reasoning，回退修复时必须 FAIL）、`internal/store/repair_test.go` 六�
 CDP 实测填充率（`/tmp/uiview/measure.mjs`）：1937px 52.6% → **71.7%**、
 1440px 73.1% → **85.0%**、1280px 74.8% → **82.7%**；每行 67 / 55 / 24 字，
 在中文舒适区间内。
+
+## 跑到很久之后「回复整体消失」：三个独立的根因
+
+现象是同一句话的不同侧面：一轮对话跑了很久（配了 `max_retries: 200`、
+`max_rounds: 150`），最后界面上那条回复不见了，或者只剩半句，刷新之后也没有。
+
+拆开看是三个 bug 叠加，任何一个单独都能造成「回复不见」：
+
+### 1. 落库用了已经被取消的 ctx
+
+`/api/chat` 给整轮挂了超时/可取消的 ctx。超时或用户点停止的那一刻，
+`ctx.Done()` 被关闭，而收尾的 `AppendMessage(ctx, reply)` 还在用同一个 ctx。
+结果是一定会返回 `context canceled`，这一轮什么都不写。
+
+**修法**：落库/改名/存状态统一用 `context.WithoutCancel(ctx)`（`writeCtx`）。
+超时恰恰是最需要把「跑到哪了」写下来的时刻，用已取消的 ctx 去写库等同于没写。
+
+### 2. 失败分支把已经流出去的正文丢掉
+
+原来的错误分支直接用一句错误话术替换 `content`。但错误发生时模型可能已经
+流式说出了几百字——用户屏幕上正看着它，一秒后整条消息被替换成「出错了」。
+现在保留已产出的部分并追加中断说明：`partial + "（…这一轮中断了：…）"`；
+只有 `partial` 为空时才整条换成错误话术。
+
+### 3. 重试没有把 ctx 当硬边界，于是「看起来永远在跑」
+
+`retryLoop` 只做 `1+MaxRetries` 次循环，循环里不看 ctx。配上 200 次重试、
+每次几十秒超时，一轮就能跑上几个小时，用户以为卡死。
+现在每次尝试**之前**先查 `ctx.Err()`，退避等待也 `select` 到 `ctx.Done()`；
+被取消时返回「已尝试 N 次后取消」而不是继续埋头重试。
+同时 4xx 不重试（鉴权错、参数错重试 200 次只会把额度打光）。
+
+回归：`internal/llm/retry_test.go`（ctx 取消立刻停、4xx 不重试、退避可被取消）
+与 `TestReasoningStreamedPerRuneIsStoredAsOneParagraph`（失败仍落库）。
+
+## `panic: close of closed channel`：scheduler 的 Stop 必须是幂等的
+
+保存设置会 `scheduler.Stop()` 一次再起一个新的，进程退出时 `main` 又停一次；
+两个 `Scheduler` 值可能持有同一个 `stop` channel（旧 agent 的引用被复制过去），
+于是第二次 `close` 直接 panic 把进程打死——日志里 03:48:10 那次就是这么没的。
+
+**修法**：`stopOnce sync.Once` + `started atomic.Bool`。
+`Start` 用 CAS 保证只起一个 loop（否则每次保存配置都多一个永不退出的协程，
+它们还引用着旧 agent）；`Stop` 的 `close` 只执行一次，重复调用是安全的。
+
+## 设置页两列布局：跟随开关必须放进同一个 Form
+
+用户要「左 chat、右 fast，默认跟随」。第一版把右上的「使用主模型」开关放在
+`<Form>` 外面（视觉上它在列头），看起来完全正常：点击后 `aria-checked` 变了、
+文案也变了，但提交的 patch 里**没有 `fast_follow_chat`**。
+因为 `Form.Item` 不在 `Form` 上下文里，值根本没进 form store。
+
+**修法**：一整块（两列 + 右上开关 + 保存按钮上方所有字段）共用一个 `Form` 实例，
+`Form.Item name="fast_follow_chat" valuePropName="checked" noStyle` 嵌在列头里。
+CDP 实测：`switch.closest('form') !== null`，切换后 PUT 请求带 `fast_follow_chat`。
+
+同一块里还去掉了「供应商预设」按钮：它会把协议/地址/模型一次性写进表单，
+用户改到一半点了它，左列的推理控件形状会跟着跳（协议变了），
+而且预设值往往不是用户真正要的端点。现在只留「协议」下拉。
+
+## 关系图：挤，是因为 fit 只量了圆点
+
+48 个实体 + 64 条关系塞进 1066×608 的视口，用户说「太挤了，想放大看某一项」。
+两件事要一起做：**加缩放**，以及**修 fit 的测量口径**。
+
+fit 原来只按节点圆点的 bbox 算可用空间，可名字画在圆点下方、明显更宽，
+于是「圆点刚好填满」而左右两侧的名字被视口边缘切掉；缩到 60% 时底部一排名字
+也一起被裁。现在 `measure(k)` 把**标签的屏幕宽度**算进 bbox（CJK 约 1em、
+西文约 0.55em），并且因为字号是 `10/k`（屏幕尺寸恒定），预留量按屏幕像素给：
+`padTop 46 / padBottom 34 / padX 26`，再迭代两次收敛 k。
+
+交互补齐：
+
+- 滚轮缩放，锚点是鼠标处（`zoomAt` 保证锚点世界坐标不动）；
+  触控板捏合被浏览器翻成带 `ctrlKey` 的 wheel，同一套逻辑、系数单独调大；
+- 工具条：缩小 / 放大 / 适配 / `1:1` / **对数刻度滑杆** / 百分比 / 展开成大图；
+- 键盘：`+ -` 缩放、`0` 适配、`1` 原始比例、方向键平移（只在 svg 聚焦时生效）；
+- 双击空白适配、双击节点把它放大到中间；
+- 拉远只画骨架标签（按 mentions 门槛 + 屏幕空间碰撞剔除），放大后名字与关系标签
+  自然浮出来——`KIND_TEXT` 给中文类型名，边标签随缩放显隐。
+
+CDP 实测（1500×980，视口 1066×608，96 个圆点、48 实体）：
+
+| 状态 | k | 标签数 | fillH | 越界节点 | 越界标签 | 压住工具条 |
+|---|---|---|---|---|---|---|
+| 打开自适应 | 0.57~0.61 | 25~28 | 91.3~97.6% | 0 | 0~1 | 0 |
+| 滑杆拖到 ≈2× | 1.97 | 89 | 490% | 80 | 52 | 0 |
+| 滑杆拖到 ≈0.39× | 0.39 | 5 | 31.2% | 0 | 0 | 0 |
+| 拖到最右 | 6.00 | — | — | — | — | 0 |
+| 拖到最左 | 0.12 | — | — | — | — | 0 |
+
+滑杆是对数刻度：rail 104px 拖到 72% → `k=1.973`（目标 2.01）、30% → `0.391`、
+0% → `0.12`、100% → `6`，百分比读数同步（197% / 39% / 12% / 600%）。
+滚轮锚点漂移 `driftX=0.36px / driftY=1.39px`（8 格放大到 2.5× 后）。
+
+早前的错误做法留档：滑杆一度用 `min=-2.12 / max=1.79` 的 log 空间算位置，
+而 `ant-slider-rail` 的实际宽度是 104px、wrapper 也是 104px，拿错元素测量会让
+「拖到 72%」落成 100%——**量之前先取 `.ant-slider-rail`，不是 `.ant-slider`**。
+
+## bash 工具：结果在 `tools[]` 里，别去 `blocks` 找
+
+新增 `internal/shell`（平台 shell 目录）+ `internal/agent/bash.go`（工具实现），
+参考 pi-desktop 的 `host-core/src/tools/shell.rs`。要点：
+
+- **只暴露稳定 id 的目录**，不接受任意可执行文件路径：Windows
+  `windows-pwsh → windows-powershell → cmd → git-bash`，Unix `ash → bash → zsh → sh`；
+- **每次执行前重探**（用户可能刚装完 pwsh，而进程已经跑了一小时）；
+- 调用形式由 id 决定：PowerShell 走固定的非交互脚本，POSIX 走 `-lc`，
+  cmd 走 `/D /Q /S /C + chcp 65001`；
+- Unix 上探测「用户登录 shell 的 PATH」并**真的注入子进程**（`mergedEnv` 必须写
+  `PATH=<login PATH>`），否则 nvm / homebrew / conda 装的命令找不到；
+- 可执行位要真判断（Unix 看 `0111`，Windows 识别 Store 的 app execution alias）；
+- 超时杀**整棵进程树**：独立进程组 + 自定义 `cmd.Cancel` + `killTree`，
+  只杀直接子进程会让 `Wait` 卡住；
+- 长输出超限时完整内容落盘到 `<data_dir>/bash-out/`，返回里带路径与全量字节数，
+  模型可以直接 grep 那个文件（对齐 pi-desktop 的 spill 思路）。
+
+**落库位置**：消息表把工具调用与结果存进 `tools_json`（前端读 `tools[]`），
+正文存 `content`、附件存 `attachments_json`、分享存 `shares_json`；
+只有喂给模型时才由 `buildHistory` 把这些折成 llm 的 `blocks`。
+端到端断言写错位置会一直「看不到工具结果」——
+`TestBashToolThroughChatAPI` 断言的是 `tools[]` 里有 `jarvis-bash-e2e`、`exit=5`、
+`shell=`，走 `/api/chat` → 工具循环 → 真实进程 → 回填落库整条链路。
+
+`/api/config` 现在回 `tool_shell`（配置）与 `tool_shell_effective` / `tool_shell_fallback`
+（实际生效与是否降级），设置页那张卡显示「当前生效：ash (busybox / Alpine)」，
+而不是只显示一个空下拉。
+
+## 推理控件形状由端点自己的协议决定
+
+`ReasoningFields` 按 `protocol` 分支：OpenAI 只有「推理级别」；Anthropic 三个旋钮
+（思考模式 / 思考深度 / 思考预算）。这一条对**两列各算各的**：
+右列（fast）用 `fast_protocol` 判断，不是看左列。
+
+CDP 实测：把 fast 单独设成 openai 后，右列只剩「推理级别」，左列仍是四个控件；
+fast 设成 anthropic 时右列四个都在。跟随模式下右列整体收起，只显示当前生效的
+端点与地址（因为此时它没有自己的旋钮可配）。
+
+总档位（左列「推理级别（总档位）」）是一个快捷方式：改它会把该端点的
+推理级别 / 思考模式 / 预算 / 深度一次性推导出来，之后再单独微调。
+`Normalize` 里预算要 ≥1024 且**小于本端点的 max_tokens**——用 Chat 的 max_tokens
+去校 Fast 的预算，会把一个本来合法的预算清成 0。
+
+## 跟随就是严格跟随（含预算）
+
+`syncFast` 在 `FollowChat=true` 时整体 `c.Fast = c.Chat`，然后只把
+温度 / 最大输出 / 超时 三个「辅助请求该有多轻」的值保留回 Fast。
+早期版本还"贴心"地保留了 Fast 上残留的推理旋钮，于是界面显示「使用主模型」、
+实际发出去的是上一次独立配置留下的 `low`——用户在界面上根本看不到这个值。
+
+CDP + 后端实测：勾「使用主模型」保存后，`GET /api/config` 里 chat 与 fast 的
+`protocol / base_url / model / reasoning_effort / thinking_mode / thinking_budget /
+anthropic_effort / modalities` 逐字段相等，只有 `max_tokens(16384 vs 900)` 与
+`temperature(0.85 vs 0.3)` 不同。反向验证也做了：把 fast 设成独立 openai 后，
+probe 端点收到的是 `POST /v1/chat/completions model=fast-model shape=openai-reasoning:low`、
+`max_tokens=900`、无 `thinking`；同时主对话仍打 `POST /v1/messages model=chat-model`、
+`thinking={type:enabled,budget_tokens:4096}`、`output_config={effort:xhigh}`、
+`temperature` 不发送（开了 thinking 就不能显式传温度）。
+
+## 跟随形态下「预算为 0」不是没跟随，是辅助端点的 max_tokens 放不下
+
+一次性对比 chat 与 fast 全套推理字段时出现过一处不一致：
+`thinking_budget` 主 1024、辅 0。看着像跟随没生效，其实是归一化的正确行为：
+`normalizeTuning` 要求预算 **≥1024 且 < 本端点的 max_tokens**，
+当时辅助端点的「轻量输出上限」是 900——1024 ≥ 900，预算放不下，只能清成 0
+（发一个 `budget_tokens ≥ max_tokens` 的请求会被官方直接 400）。
+
+把辅助端点的 max_tokens 调到 4096 后，逐字段对比全部相等：
+
+| 字段 | chat | fast（跟随） |
+|---|---|---|
+| protocol / base_url / model | anthropic / …modelharbor.top / deepseek-flash | 相同 |
+| reasoning_effort | xhigh | xhigh |
+| thinking_mode | adaptive | adaptive |
+| thinking_budget | 1024 | 1024 |
+| anthropic_effort | xhigh | xhigh |
+| modalities | [text, image] | [text, image] |
+| max_tokens / temperature | 16384 / 0.85 | 4096 / 0.3（**故意不同**） |
+
+所以「跟随」只放过三个「辅助请求该有多轻」的值，其余一律严格相等。
+界面上的提示也写清楚了：想把后台换成更便宜的小模型，把右上角切成「独立配置」。
+
+## Anthropic 三旋钮打到真实端点：逐字段回读
+
+不是「代码里有这个字段」就算接通。做了一次透传抓包（本地代理把请求体
+关键字段 dump 后再原样转发到真实端点，凭证不落日志），三种模式各打一轮：
+
+```
+thinking_mode=enabled  budget=2048 effort=high
+  {"max_tokens":16384,"model":"deepseek-flash","output_config":{"effort":"high"},
+   "stream":true,"thinking":{"budget_tokens":2048,"type":"enabled"}}
+thinking_mode=adaptive effort=xhigh
+  {"max_tokens":32,"model":"deepseek-flash","output_config":{"effort":"xhigh"},
+   "stream":true,"thinking":{"type":"adaptive"}}
+thinking_mode=disabled
+  {"max_tokens":32,"model":"deepseek-flash","stream":true,"thinking":{"type":"disabled"}}
+```
+
+三条对应关系：`enabled` 一定带 `budget_tokens`；`adaptive` 只给 type、不给预算
+（预算交给模型自己决定），但 `output_config.effort` 照发；`disabled` 只发 disabled、
+不回吐 effort。另外注意 **开了 thinking 之后 `temperature` 不再发送**——
+官方硬要求，代码里是显式置 0 + `omitempty` 让出的。
+
+同一时刻辅助端点（当时是独立 openai）打在 `/v1/chat/completions`、
+`reasoning_effort=medium`、`max_tokens=4096`、无 `thinking` 字段，
+证明两条链路真的各走各的协议。
+
+## 关系图上一条线上「糊掉的文字」：不是多段文字，是十几条线横穿一个标签
+
+用户截了张图，红框里一条线上有一团看不清的东西，问「这是多段文字吗」。
+
+放大到 6 倍看那团像素，再上 DOM 探针一量，结论是**两件事**：
+
+### 1. 主因：后画的线横穿了先画的标签
+
+原来的渲染是「每条边把自己的 `<line>` 和 `<text>` 画在同一个 `<g>` 里」，
+SVG 的绘制顺序就是 DOM 顺序，于是**后面的线直接划在已画好的文字上**。
+实测（96 节点 / 62 边，放大到 164%）：
+
+| 标签 | 被多少条线穿过 | 其中在它之后绘制 |
+|---|---|---|
+| 考虑开发 | 16 | 12 |
+| 在等待交付 | 16 | 1 |
+| 在考察 | 15 | 14 |
+| 在考虑学习 | 15 | 12 |
+| 放弃学习 | 12 | 9 |
+
+「在考察」被 15 条线穿过、14 条压在它上面——字被切成碎片，看上去就像一团
+重叠的字，但 DOM 里只有**一个** `<text>`，内容就是「在考察」。
+
+### 2. 次因：同一对节点之间的多条关系，标签精确重合
+
+真实数据里同一对节点常有多条关系：`用户→贾维斯` **9 条**、`用户→k8s 面板` 3 条、
+`用户→kubernetes` 2 条……中点坐标完全一样，9 个词画在同一个像素位置。
+这不是「显示 bug」，是数据本身的形状（同一对实体在不同时刻/不同记忆里
+留下了不同的关系词），界面必须负责把它们分开。
+
+### 修法
+
+1. **分三层绘制**：`graph-edges`（全部线）→ 节点圆点 → `graph-labels`（全部文字）。
+   文字永远最后画，任何线都不可能再压住它。
+2. **文字加底色描边**：`stroke="#080c12"` + `paint-order="stroke"` +
+   `stroke-linejoin="round"`（屏幕恒定 3.2px）。stroke 跟着字形轮廓走，
+   不像矩形底衬那样挡住邻居。像素级对比验证有效：有描边时线在字前被切断，
+   去掉描边后线直接穿过文字。
+3. **同组关系沿边分散**：第 i 条画在 `(i+1)/(n+1)` 处（一条时仍放正中），
+   再交替往法向偏半格。这样 `用户→贾维斯` 的 9 条关系沿边铺开，
+   而不是全堆在中点。
+4. **标签放置时做碰撞消解**：先试原位，撞了就往法向挪（0, ±1, ±1.5, ±2 … ±4 格），
+   挪不开才不画；**把最终位置存下来给渲染层用**，避免「测的位置」和
+   「画的位置」不一致导致检测白做。
+5. 字号 8.5 → **9.5px**，颜色提亮（`#6b7c93` → `#8194ab`，高亮 `#cfe0f2`）。
+
+### 一个把修复抵消掉的错误（留档）
+
+第一次改完，同组标签间距实测还是 0~0.9px。原因有两层：
+
+- `edgeGroups` 用 `useEffect + ref` 存，**ref 变化不触发重渲染**：首帧读到空 Map
+  （`findIndex` 返回 -1 → 全不偏移），effect 跑完即使写了 ref 也不会重画。
+  改成 `useMemo` 才对。
+- 碰撞盒宽度乘了 `0.95`——方向反了。实测「估算宽度 / 实际渲染宽度」：
+  中文 1.009、短西文 1.05、最小 0.823，也就是说估算**偏小**，
+  再乘 0.95 只会让检测更迟钝。改成 `*1.12` 并把盒高从 13px 校准到
+  基线上 10 / 下 4（9.5px 字号的行框实测 14px）。
+
+### 实测结果
+
+18 个「视口 × 缩放」组合（1500/1000/390 宽 × 0.9~4.4 倍）：
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| 文字重叠（字迹真正相压） | 每个组合 1~15 处 | **全部 0** |
+| 单标签被线横穿 | 最多 26 条 | 0（文字层在最后） |
+| 同组关系标签最小间距 | 0px（完全重合） | 0~0.7px 紧贴，绝大多数 ≥1.3px |
+| 边标签屏幕字号 | 8.5px | 9.5px |
+| 自适应 fillH | 93~98% | 95.7%（未受影响） |
+| 越界节点/标签 | 0 | 0 |
+
+截图：`after-fix.png`（复现用户截图视角）、`fixed-dense.png`、
+`halo-compare.png`（有/无描边的像素对比）、`fixed-phone-1x.png`。
+
+## 预览：150% 把内容裁掉、以及「扩展名骗人」的表格与文本
+
+用户发了两张截图：一张是关系图（上一节），另一张是 docx 预览——上方还留着窄窄一条正文，
+下面整块空白。放大到 150% 之后尤其明显。
+
+### 根因：缩放被加在**宽度**上，内容比弹窗宽就被裁掉
+
+旧实现给 iframe 直接设 `width: ${zoom}%`。容器是 1130px，150% 就成了 1695px，
+iframe 是块级元素、容器 `overflow` 又没开，于是右边 565px 直接被切在可视区外：
+
+| 写法 | inner 计算宽 | iframe 宽 | 超出容器 | 被裁 |
+|---|---|---|---|---|
+| 旧 `width:150%` | 1695px | 1695px | **565px** | 右侧 565px |
+| 新 `zoom:150%` | 1130px | 1130px | 0 | 0 |
+
+还原方式：临时加 `?oldzoom=1` 开关跑同一段测量（取证后已删除），
+两组数字就是上表。
+
+**修法**：`ZoomBox` 容器永远 100% 宽，缩放只作用在内容层，用 CSS
+`zoom`（参与布局计算，放大后由外层 `overflow:auto` 出滚动条）而不是
+`transform: scale()`（不改变布局尺寸，放大后仍然按 100% 排版、只是被画大，
+右侧照样溢出）。表格/文本/代码/JSON/Markdown/文档/网页共用这一个容器。
+验证：docx / html 在 150% 下 `frameOverflowsBody=false`、`clipped=0`，
+表格列宽保持 1130px、行高按 1.5 倍增长（30.9 → 45.9px）。
+
+### 表格与文本预览：xlsx / csv / tsv / json / md / 代码
+
+用户点名要 xlsx、csv 这类文件能预览。新增：
+
+| 类型 | 解析方式 | 渲染 |
+|---|---|---|
+| xlsx / xls / ods / xlsb | SheetJS（浏览器内存） | 表格，首行当表头，行号 + 粘性表头 |
+| csv / tsv / psv / 分隔文本 | 自写 RFC4180 解析 | 同上，自动识别 `,` `\t` `;` `\|` |
+| json | `JSON.parse` 后格式化 | 等宽高亮无、出错退回原文 |
+| md | react-markdown + gfm | 标题/表格/代码块 |
+| 代码（.go/.py/.ts…） | 按行切 | 带行号、等宽 |
+| 图片/音频/视频 | 浏览器原生 | 对应标签 |
+
+两个实现细节值得记：
+
+- **分隔符靠「一致性」判，不靠「总出现次数」**。CSV 里逗号当然最多，但若某些行
+  的备注字段里写了一串逗号（`"说好,再议,下周"`），总次数法就会选错、整张表错位。
+  现在的做法是取前 20 行统计每种候选分隔符每行出现次数，取「各行次数相同且 > 0」
+  的那个；引号内的分隔符不计入。
+- **解析要认引号**（`"北京, 朝阳"` 是一个字段、`""` 是转义引号、字段内可含换行）。
+  `split(',')` 在这类数据上必然错位，而分享出来的 CSV 里这种字段极常见。
+
+xlsx 体积 500KB（gzip 162KB），所以 **mammoth / xlsx / react-markdown 全部改成
+动态 `import()`**：首屏从 1.89MB 降到 **1.21MB（gzip 387KB）**，比加功能之前
+（1.51MB）还小；xlsx 拆成独立 chunk，只在真的预览表格时才下载。
+
+### 让模型来指定预览格式
+
+浏览器只能按扩展名与 MIME 猜，而真实世界里这两样经常骗人：
+
+- 财务系统导出的「报表.xls」其实是 HTML 表格；
+- 数据同学给的 `数据.txt` 内容是分号分隔的 CSV；
+- 采集脚本写的 `.log` 里其实是一行一条 JSON；
+- `.csv` 有时候是制表符分隔。
+
+**只有读过内容的一方才知道该怎么渲染**。所以 `share` 工具新增 `preview` 参数，
+模型可以显式指定：`table / csv / tsv / json / text / code / markdown / html /
+pdf / docx / image / audio / video`。前端拿到后：
+
+1. 优先按它选渲染器（并在标题旁显示一个「由 AI 指定」标签，让用户知道这不是猜的）；
+2. 留下兜底：没指定时按扩展名/MIME，再不行加载后嗅探内容
+   （`text` 看起来像表格就转表格、像 JSON 就格式化）；
+3. 不认识的值直接丢弃（`normalizePreview`），不让乱写的东西透到界面。
+
+后端还收几个同义写法（`spreadsheet/excel/sheet → table`、`plain/txt/log → text`、
+`source → code` …），因为模型即使看到枚举也偶尔写近义词，直接丢掉太浪费它读过的内容。
+
+**前后端清单必须一致**：`agent.PreviewFormats` 与前端 `PREVIEW_FORMATS` 多一个少一个
+都会造成「模型说 table、界面还是当文本」这种哑失败且不报错。加了
+`TestSharePreviewFormatListMatchesFrontend` 读前端源码做交叉校验。
+
+端到端验证（假模型 → 真工具 → 真落库 → 真前端）：
+模型返回 `share{path:"部门表.txt", preview:"table"}` → 落库
+`shares[0].preview = "table"` → 卡片图标变成表格 → 弹窗标题「表格」+「由 AI 指定」
+→ 分隔符显示「分号」→ 渲染出 3 行 4 列（姓名/部门/工号）。

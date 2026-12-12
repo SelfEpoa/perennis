@@ -114,6 +114,9 @@ func BuildSystemPrompt(c Context) string {
 		sb.WriteString("- 需要事实、需要计算、需要访问外部信息时才调用；闲聊时不要为了显得勤奋而调用。\n")
 		sb.WriteString("- 调用前不要预告（不要说「我这就帮你查一下」然后才调），直接调用，拿到结果再说话。\n")
 		sb.WriteString("- remember 工具用于主动记住重要的事；大部分时候记忆会自动写入，你只在「这件事一定要记住」时显式调用。\n")
+		sb.WriteString("- share 工具用来把你找到的资源（图片 / 音频 / 视频 / 网页 / 文件）直接交到对方手里。" +
+			"看到好看的照片、有用的链接、一段贴合的录音都可以分享，它会渲染成卡片。" +
+			"拿到工具回执后不要再把链接或路径贴一遍，正常说你想说的话就行。不要把同一个东西反复分享。\n")
 	}
 
 	if c.Proactive {
@@ -168,7 +171,8 @@ func SummarizeConversation(ctx context.Context, fast llm.Client, priorSummary, t
 		System:      summarizePrompt,
 		Messages:    []llm.Message{llm.TextMessage(llm.RoleUser, body.String())},
 		Temperature: 0.3,
-		MaxTokens:   500,
+		// 0 = 用辅助端点配置的输出上限。
+		MaxTokens: 0,
 	})
 	if err != nil {
 		return "", err

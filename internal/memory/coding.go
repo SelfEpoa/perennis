@@ -130,7 +130,9 @@ func (e *Engine) EncodeWithModel(ctx context.Context, fast llm.Client, transcrip
 		System:      extractPrompt,
 		Messages:    []llm.Message{llm.TextMessage(llm.RoleUser, user)},
 		Temperature: 0.2,
-		MaxTokens:   1200,
+		// 不写死上限：辅助端点的 max_tokens 由用户配置，
+		// 0 表示交给客户端用该端点的默认值（fast_max_tokens）。
+		MaxTokens: 0,
 	}, res)
 	if err != nil {
 		return nil, err
@@ -417,7 +419,7 @@ func (e *Engine) Consolidate(ctx context.Context, fast llm.Client, persona, rela
 		System:      consolidatePrompt,
 		Messages:    []llm.Message{llm.TextMessage(llm.RoleUser, user)},
 		Temperature: 0.35,
-		MaxTokens:   1500,
+		MaxTokens:   0,
 	}, res); err != nil {
 		return nil, err
 	}

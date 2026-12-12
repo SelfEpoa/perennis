@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -37,7 +38,7 @@ func TestOpenAIStreamText(t *testing.T) {
 
 	c := NewOpenAI(srv.URL, "k", "test-model", 10*time.Second, nil)
 	var sb strings.Builder
-	resp, err := c.Stream(Request{
+	resp, err := c.Stream(context.Background(), Request{
 		Messages: []Message{TextMessage(RoleUser, "hi")},
 	}, func(ch Chunk) error {
 		sb.WriteString(ch.Text)
@@ -68,7 +69,7 @@ func TestOpenAIStreamToolCalls(t *testing.T) {
 
 	c := NewOpenAI(srv.URL, "k", "m", 10*time.Second, nil)
 	var starts []string
-	resp, err := c.Stream(Request{
+	resp, err := c.Stream(context.Background(), Request{
 		Messages: []Message{TextMessage(RoleUser, "北京天气")},
 		Tools: []Tool{{
 			Name: "get_weather", Description: "查天气",
@@ -110,7 +111,7 @@ func TestOpenAINonStreamFallback(t *testing.T) {
 
 	c := NewOpenAI(srv.URL, "k", "m", 10*time.Second, nil)
 	var sb strings.Builder
-	resp, err := c.Stream(Request{Messages: []Message{TextMessage(RoleUser, "hi")}},
+	resp, err := c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}},
 		func(ch Chunk) error { sb.WriteString(ch.Text); return nil })
 	if err != nil {
 		t.Fatalf("stream: %v", err)
@@ -133,7 +134,7 @@ func TestOpenAIErrorIsNotRetried(t *testing.T) {
 	defer srv.Close()
 
 	c := NewOpenAI(srv.URL, "bad", "m", 5*time.Second, nil)
-	_, err := c.Stream(Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
+	_, err := c.Stream(context.Background(), Request{Messages: []Message{TextMessage(RoleUser, "hi")}}, nil)
 	if err == nil {
 		t.Fatal("应当返回错误")
 	}
@@ -158,7 +159,7 @@ func TestAnthropicStreamText(t *testing.T) {
 
 	c := NewAnthropic(srv.URL, "k", "claude", 10*time.Second, nil)
 	var sb strings.Builder
-	resp, err := c.Stream(Request{
+	resp, err := c.Stream(context.Background(), Request{
 		System:   "you are helpful",
 		Messages: []Message{TextMessage(RoleUser, "hi")},
 	}, func(ch Chunk) error {
@@ -187,7 +188,7 @@ func TestAnthropicToolUse(t *testing.T) {
 	defer srv.Close()
 
 	c := NewAnthropic(srv.URL, "k", "claude", 10*time.Second, nil)
-	resp, err := c.Stream(Request{
+	resp, err := c.Stream(context.Background(), Request{
 		Messages: []Message{TextMessage(RoleUser, "list files")},
 		Tools:    []Tool{{Name: "run", Description: "run cmd", Schema: json.RawMessage(`{"type":"object"}`)}},
 	}, nil)

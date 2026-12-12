@@ -28,14 +28,67 @@ type Message struct {
 	// 「调了哪个工具、参数是什么、返回了什么」。
 	Tools json.RawMessage `json:"tools,omitempty"`
 	// Mood 保存生成该条消息时的内在状态快照，便于回看"当时的心情"。
-	Mood      json.RawMessage `json:"mood,omitempty"`
-	CreatedAt int64           `json:"created_at"`
-	Seq       int64           `json:"seq"`
-	TokensIn  int             `json:"tokens_in"`
-	TokensOut int             `json:"tokens_out"`
-	Proactive bool            `json:"proactive"`
+	Mood json.RawMessage `json:"mood,omitempty"`
+	// Attachments 是用户这条消息附带的文件**元数据**。
+	// 只存名字 / 类型 / 大小 / 服务端路径，绝不存文件内容——
+	// 内容由模型自己按自身支持的模态去调多模态工具读。
+	Attachments []Attachment `json:"attachments,omitempty"`
+	CreatedAt   int64        `json:"created_at"`
+	Seq         int64        `json:"seq"`
+	TokensIn    int          `json:"tokens_in"`
+	TokensOut   int          `json:"tokens_out"`
+	Proactive   bool         `json:"proactive"`
 	// Recalled 是本轮注入的长期记忆 id（仅用于前端展示，不持久化）。
 	Recalled []string `json:"recalled,omitempty"`
+	// Shares 是贾维斯主动分享给用户的资源（图片 / 网页 / 文件 / 音频 / 视频）。
+	// 和 Attachments 正好相反：那是用户给它的，这是它给用户的。
+	Shares []Share `json:"shares,omitempty"`
+}
+
+// Share 是贾维斯主动分享给用户的资源。
+//
+// URL 是浏览器可直接访问的地址：外链就是原 URL，本地文件是 /api/uploads/<file>。
+// 与 Attachment 一样，只有描述、不存文件内容。
+type Share struct {
+	// Kind：image / audio / video / link / file
+	Kind  string `json:"kind"`
+	Title string `json:"title"`
+	// Note 是它自己写的一句“为什么想到给你”。
+	Note string `json:"note,omitempty"`
+	URL  string `json:"url"`
+	Mime string `json:"mime,omitempty"`
+	Size int64  `json:"size,omitempty"`
+	// Site 是外链的站点名，用于卡片角标。
+	Site string `json:"site,omitempty"`
+	// Preview 是**由模型自己判断**的预览格式（可留空）。
+	//
+	// 为什么让模型来说：浏览器只看扩展名与 MIME，而真实世界里这两样经常骗人——
+	// 导出的报表叫 .xls 实际是 HTML 表格、CSV 用 .txt 存、日志后缀是 .log
+	// 但内容是 JSON、`.csv` 里其实用分号或制表符分隔。只有真正读过内容的一方
+	// 才知道该用哪种渲染方式。留空时前端仍按扩展名/MIME 兜底，行为不变。
+	//
+	// 取值见 PreviewFormats；不认识的取值会被丢弃（前端会再兜底一次）。
+	Preview string `json:"preview,omitempty"`
+}
+
+// Attachment 是用户消息附带文件的元数据。
+//
+// 只描述、不承载内容：前端选中/粘贴文件后只把这份元数据发给 /api/chat，
+// 模型再按自身声明的模态决定要不要调 see_image / hear_audio / watch_video
+// 去真正读取 Path 指向的文件。这样：
+//   - 模型不支持某模态时，文件就只是一行说明，不会把请求打挂；
+//   - 上下文体量可控，不会因为用户选了 10 个文件就爆 token。
+type Attachment struct {
+	Name string `json:"name"`
+	Mime string `json:"mime"`
+	Size int64  `json:"size"`
+	// Kind 是粗分类（image/audio/video/file），给模型一个先验。
+	Kind string `json:"kind"`
+	// Path 是服务端本地路径（上传落盘后才有）；没有则为空。
+	Path string `json:"path,omitempty"`
+	// URL 是浏览器可直取的地址（/api/uploads/<file>），预览与下载都用它。
+	// 前端不应知道服务端文件系统路径，Path 只给模型看。
+	URL string `json:"url,omitempty"`
 }
 
 func (d *DB) CreateSession(ctx context.Context, title string) (*Session, error) {
@@ -129,11 +182,24 @@ func (d *DB) AppendMessage(ctx context.Context, m *Message) error {
 	if len(m.Tools) > 0 {
 		tools = string(m.Tools)
 	}
+	attachments := ""
+	if len(m.Attachments) > 0 {
+		if b, err := json.Marshal(m.Attachments); err == nil {
+			attachments = string(b)
+		}
+	}
+	shares := ""
+	if len(m.Shares) > 0 {
+		if b, err := json.Marshal(m.Shares); err == nil {
+			shares = string(b)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO messages(
-			id, session_id, role, content, thought, mood_json, tools_json, created_at, seq, tokens_in, tokens_out, proactive)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-		m.ID, m.SessionID, m.Role, m.Content, m.Thought, mood, tools, m.CreatedAt, m.Seq,
-		m.TokensIn, m.TokensOut, boolInt(m.Proactive)); err != nil {
+			id, session_id, role, content, thought, mood_json, tools_json, attachments_json,
+			shares_json, created_at, seq, tokens_in, tokens_out, proactive)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		m.ID, m.SessionID, m.Role, m.Content, m.Thought, mood, tools, attachments, shares,
+		m.CreatedAt, m.Seq, m.TokensIn, m.TokensOut, boolInt(m.Proactive)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -149,7 +215,8 @@ func (d *DB) Messages(ctx context.Context, sessionID string, limit int) ([]*Mess
 		limit = 200
 	}
 	rows, err := d.sql.QueryContext(ctx, `SELECT
-		id, session_id, role, content, thought, mood_json, tools_json, created_at, seq, tokens_in, tokens_out, proactive
+		id, session_id, role, content, thought, mood_json, tools_json, attachments_json, shares_json,
+		created_at, seq, tokens_in, tokens_out, proactive
 		FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT ?`, sessionID, limit)
 	if err != nil {
 		return nil, err
@@ -158,9 +225,9 @@ func (d *DB) Messages(ctx context.Context, sessionID string, limit int) ([]*Mess
 	var out []*Message
 	for rows.Next() {
 		m := &Message{}
-		var mood, tools string
+		var mood, tools, attachments, shares string
 		var proactive int
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.Thought, &mood, &tools,
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &m.Thought, &mood, &tools, &attachments, &shares,
 			&m.CreatedAt, &m.Seq, &m.TokensIn, &m.TokensOut, &proactive); err != nil {
 			return nil, err
 		}
@@ -169,6 +236,12 @@ func (d *DB) Messages(ctx context.Context, sessionID string, limit int) ([]*Mess
 		}
 		if tools != "" {
 			m.Tools = json.RawMessage(tools)
+		}
+		if attachments != "" {
+			_ = json.Unmarshal([]byte(attachments), &m.Attachments)
+		}
+		if shares != "" {
+			_ = json.Unmarshal([]byte(shares), &m.Shares)
 		}
 		m.Proactive = proactive != 0
 		out = append(out, m)

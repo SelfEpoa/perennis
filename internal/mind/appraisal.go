@@ -86,7 +86,8 @@ func Appraise(ctx context.Context, fast llm.Client, name, persona, relation, rec
 		System:      prompt,
 		Messages:    []llm.Message{llm.TextMessage(llm.RoleUser, body)},
 		Temperature: 0.35,
-		MaxTokens:   800,
+		// 0 = 用辅助端点自己配置的 max_tokens，而不是钉死一个数字。
+		MaxTokens: 0,
 	}, a)
 	if err != nil {
 		return nil, err

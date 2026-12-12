@@ -22,6 +22,14 @@ type OpenAIClient struct {
 	Model        string
 	Timeout      time.Duration
 	ExtraHeaders map[string]string
+	// Reasoning 是推理强度（openai 协议的 reasoning_effort）。
+	Reasoning string
+	// MaxTokensDefault 是这个端点「没显式指定时」的输出上限。
+	// 辅助请求（内心评估 / 记忆编码 / 摘要）只需求一两句话，
+	// 所以它们不写死自己的 max_tokens，而是用**本端点配置的值**。
+	MaxTokensDefault int
+	// Retry 是失败重试策略（由配置决定）。
+	Retry RetryPolicy
 
 	http *http.Client
 	once sync.Once
@@ -84,6 +92,9 @@ type oaRequest struct {
 	Tools         []oaTool      `json:"tools,omitempty"`
 	StreamOptions *oaStreamOpts `json:"stream_options,omitempty"`
 	Stop          []string      `json:"stop,omitempty"`
+	// ReasoningEffort 只对支持推理的模型生效，其它模型收到会报 400，
+	// 所以只在显式配置了推理强度时才发。
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type oaStreamOpts struct {
@@ -106,6 +117,14 @@ type oaContentPart struct {
 	ImageURL *struct {
 		URL string `json:"url"`
 	} `json:"image_url,omitempty"`
+	// input_audio：OpenAI 的音频输入格式。
+	InputAudio *struct {
+		Data   string `json:"data"`
+		Format string `json:"format"`
+	} `json:"input_audio,omitempty"`
+	VideoURL *struct {
+		URL string `json:"url"`
+	} `json:"video_url,omitempty"`
 }
 
 func toOAMessages(system string, msgs []Message) []oaMessage {
@@ -142,7 +161,31 @@ func toOAMessages(system string, msgs []Message) []oaMessage {
 						Type: "image_url",
 						ImageURL: &struct {
 							URL string `json:"url"`
-						}{URL: b.ImageURL},
+						}{URL: b.MediaURL()},
+					})
+				case BlockAudio:
+					// 远端地址的音频无法用 input_audio（它只收 base64），
+					// 这时退化成一句文本说明，避免整轮请求 400。
+					if b.Data != "" {
+						parts = append(parts, oaContentPart{
+							Type: "input_audio",
+							InputAudio: &struct {
+								Data   string `json:"data"`
+								Format string `json:"format"`
+							}{Data: b.Data, Format: audioFormatOf(b)},
+						})
+					} else {
+						parts = append(parts, oaContentPart{
+							Type: "text",
+							Text: "[音频] " + b.MediaURL() + "（当前协议只能传 base64 音频，无法直接播放这个地址）",
+						})
+					}
+				case BlockVideo:
+					parts = append(parts, oaContentPart{
+						Type: "video_url",
+						VideoURL: &struct {
+							URL string `json:"url"`
+						}{URL: b.MediaURL()},
 					})
 				case BlockToolUse:
 					calls = append(calls, oaToolCall{
@@ -157,7 +200,9 @@ func toOAMessages(system string, msgs []Message) []oaMessage {
 			}
 			msg := oaMessage{Role: m.Role, ToolCalls: calls}
 			switch {
-			case len(parts) > 1 || (len(parts) == 1 && parts[0].Type == "image_url"):
+			case len(parts) > 1:
+				msg.Content = parts
+			case len(parts) == 1 && parts[0].Type != "text":
 				msg.Content = parts
 			case len(texts) > 0:
 				msg.Content = strings.Join(texts, "\n")
@@ -170,7 +215,7 @@ func toOAMessages(system string, msgs []Message) []oaMessage {
 	return out
 }
 
-func (c *OpenAIClient) Stream(req Request, emit Emitter) (*Response, error) {
+func (c *OpenAIClient) Stream(ctx context.Context, req Request, emit Emitter) (*Response, error) {
 	body := oaRequest{
 		Model:         req.ModelName(c.Model),
 		Messages:      toOAMessages(req.System, req.Messages),
@@ -183,6 +228,7 @@ func (c *OpenAIClient) Stream(req Request, emit Emitter) (*Response, error) {
 	if body.MaxTokens == 0 {
 		body.MaxTokens = c.maxTokensDefault()
 	}
+	body.ReasoningEffort = c.reasoning(req.ReasoningEffort)
 	if len(req.Tools) > 0 {
 		body.Tools = make([]oaTool, 0, len(req.Tools))
 		for _, t := range req.Tools {
@@ -203,40 +249,62 @@ func (c *OpenAIClient) Stream(req Request, emit Emitter) (*Response, error) {
 		return nil, err
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt*attempt) * 800 * time.Millisecond)
-		}
-		resp, err := c.do(payload)
+	resp, err := retryLoop(ctx, c.Retry, func() (*Response, error) {
+		r, err := c.do(ctx, payload)
 		if err != nil {
-			lastErr = err
-			if ae, ok := err.(*APIError); ok && !isRetryable(ae.Status) {
-				return nil, err
-			}
-			continue
+			return nil, err
 		}
-		out, err := c.consume(resp, emit)
-		if err != nil {
-			lastErr = err
-			if ae, ok := err.(*APIError); ok && !isRetryable(ae.Status) {
-				return nil, err
-			}
-			continue
-		}
-		return out, nil
+		return c.consume(r, emit)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("openai 请求失败（已重试）: %w", lastErr)
+	return resp, nil
 }
 
-func (c *OpenAIClient) maxTokensDefault() int { return 2048 }
+// openAIEfforts 是 OpenAI 协议 reasoning_effort 的官方枚举。
+// 见 openai-python 的 ReasoningEffort：none / minimal / low / medium / high / xhigh / max。
+// 注意 "off" 表示**不发这个字段**（老模型与不支持推理的实现收到会 400），
+// 而 "none" 是官方枚举里的合法值（显式要求不思考）。
+var openAIEfforts = map[string]bool{
+	"none": true, "minimal": true, "low": true, "medium": true,
+	"high": true, "xhigh": true, "max": true,
+}
 
-func (c *OpenAIClient) do(payload []byte) (*http.Response, error) {
+// reasoning 返回应当发送的 reasoning_effort；请求级覆盖客户端级。
+func (c *OpenAIClient) reasoning(reqLevel string) string {
+	if v := openAIEffort(reqLevel); v != "" {
+		return v
+	}
+	return openAIEffort(c.Reasoning)
+}
+
+// openAIEffort 过滤掉 Anthropic 专用值（adaptive / between_tools）
+// 与 "off"，因为 OpenAI 协议里没有这两个东西。
+func openAIEffort(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if openAIEfforts[v] {
+		return v
+	}
+	return ""
+}
+
+func (c *OpenAIClient) maxTokensDefault() int {
+	if c.MaxTokensDefault > 0 {
+		return c.MaxTokensDefault
+	}
+	return 2048
+}
+
+func (c *OpenAIClient) do(ctx context.Context, payload []byte) (*http.Response, error) {
 	url := c.BaseURL
 	if !strings.HasSuffix(url, "/chat/completions") {
 		url += "/chat/completions"
 	}
-	hreq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(payload))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -464,4 +532,15 @@ func cmpStr(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// audioFormatOf 取音频格式名，缺省 wav。
+func audioFormatOf(b Block) string {
+	if b.AudioFormat != "" {
+		return b.AudioFormat
+	}
+	if i := strings.Index(b.MimeType, "/"); i >= 0 {
+		return b.MimeType[i+1:]
+	}
+	return "wav"
 }

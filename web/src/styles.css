@@ -1525,8 +1525,485 @@ body {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 9px 9px 9px 15px;
+  padding: 9px 9px 9px 9px;
   box-shadow: 0 6px 26px rgba(0, 0, 0, 0.28);
+}
+
+/* 附件条：在输入框上方，与输入框同宽。 */
+.attach-strip {
+  max-width: var(--chat-max);
+  margin: 0 auto 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  padding: 4px 6px 4px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--line-2);
+  background: rgba(24, 33, 46, 0.92);
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+/* 可点开的附件（图片预览 / 下载提示）要给出手型光标与 hover 反馈。 */
+.attach-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s, background 0.16s, color 0.16s;
+}
+
+.attach-clickable:hover {
+  border-color: rgba(77, 163, 255, 0.55);
+  background: rgba(77, 163, 255, 0.1);
+  color: var(--text);
+}
+
+.attach-chip .attach-icon {
+  color: #4da3ff;
+  display: flex;
+  font-size: 12px;
+  flex: none;
+}
+
+.attach-chip .attach-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attach-chip .attach-size {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.attach-chip .attach-del {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  padding: 1px 2px;
+  border-radius: 5px;
+  font-size: 10px;
+  flex: none;
+}
+
+.attach-chip .attach-del:hover {
+  color: #ff6b81;
+  background: rgba(255, 107, 129, 0.12);
+}
+
+.attach-loading {
+  color: var(--text-3);
+}
+
+/* 附件按钮：和发送按钮同一竖向节奏，但更低调。 */
+.attach-btn {
+  width: clamp(30px, 3.2vh, 34px);
+  height: clamp(30px, 3.2vh, 34px);
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: rgba(24, 33, 46, 0.7);
+  color: var(--text-2);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font-size: 14px;
+  transition: color 0.16s, border-color 0.16s;
+}
+
+.attach-btn:hover:not(:disabled) {
+  color: #4da3ff;
+  border-color: rgba(77, 163, 255, 0.5);
+}
+
+.attach-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 历史消息里的附件标签。 */
+.msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  max-width: min(560px, 82%);
+  justify-content: flex-end;
+  align-items: center;
+}
+
+/* antd Image 缩略图：圆角 + 轻微悬浮反馈，与气泡同一侧的圆角。 */
+.attach-thumb {
+  border: 1px solid var(--line-2);
+  transition: transform 0.16s, border-color 0.16s;
+}
+
+.attach-thumb:hover {
+  border-color: rgba(77, 163, 255, 0.6);
+  transform: translateY(-1px);
+}
+
+/* 待发送区里带头像缩略图的 chip 要窄一点，避免撑开一行。 */
+.attach-chip-img {
+  padding-left: 4px;
+}
+
+.attach-chip-img .attach-name {
+  max-width: 120px;
+}
+
+.msg-attach {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line-2);
+  background: rgba(24, 33, 46, 0.7);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.msg-attach .attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 贾维斯主动分享的卡片 ---------- */
+
+.share-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  max-width: min(560px, 100%);
+}
+
+.share-card {
+  display: flex;
+  gap: 12px;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line-2);
+  background: linear-gradient(160deg, rgba(30, 44, 62, 0.72), rgba(20, 28, 40, 0.72));
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.16s, transform 0.16s, box-shadow 0.16s;
+  overflow: hidden;
+}
+
+.share-card:hover {
+  border-color: rgba(77, 163, 255, 0.5);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+}
+
+.share-card-link:hover,
+.share-card-file:hover {
+  transform: translateY(-1px);
+}
+
+.share-card-link,
+.share-card-file {
+  cursor: pointer;
+}
+
+.share-card-img {
+  align-items: stretch;
+  padding: 8px;
+}
+
+/* 音频卡片：整体竖排，播放器占满宽度。
+   横排时（220px 宽的原生 audio）时间与进度挤在同一行读不出来，
+   竖排后进度条能吃到整卡片宽度。 */
+.share-card-audio {
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 10px 8px;
+}
+
+.share-audio-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.share-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  justify-content: center;
+}
+
+.share-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.share-note {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+
+.share-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  margin-top: 2px;
+}
+
+.share-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #7fb4ff;
+}
+
+.share-site,
+.share-mime {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.share-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
+  text-decoration: none;
+  margin-left: auto;
+}
+
+.share-action:hover {
+  color: #4da3ff;
+}
+
+.share-icon {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border-radius: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 19px;
+  align-self: center;
+}
+
+.share-icon-link {
+  background: rgba(77, 163, 255, 0.14);
+  color: #6cb2ff;
+}
+
+.share-icon-audio {
+  width: 38px;
+  height: 38px;
+  font-size: 17px;
+  background: rgba(61, 218, 215, 0.14);
+  color: var(--cyan);
+}
+
+.share-icon-file {
+  background: rgba(143, 160, 184, 0.14);
+  color: #9fb0c7;
+}
+
+.share-media {
+  width: 220px;
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+
+.share-media video {
+  width: 100%;
+  border-radius: 9px;
+  display: block;
+  background: #000;
+}
+
+/* ---------- 音频播放器（react-h5-audio-player）深色化 ----------
+   库自带的配色是白底 + 灰条，直接放进来会像一张贴错位置的便签。
+   这里只覆盖颜色/尺寸，不动布局结构：播放键、进度、时间、音量各就各位。 */
+
+.jr-audio.rhap_container {
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  border-radius: 10px;
+}
+
+.jr-audio .rhap_main {
+  gap: 2px;
+}
+
+.jr-audio .rhap_progress-section {
+  /* 进度行占满整宽，时间固定在两端 */
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.jr-audio .rhap_progress-container {
+  margin: 0 10px;
+  height: 16px;
+}
+
+.jr-audio .rhap_progress-bar {
+  height: 4px;
+  background: rgba(143, 160, 184, 0.22);
+  border-radius: 3px;
+}
+
+.jr-audio .rhap_progress-filled {
+  background: linear-gradient(90deg, var(--cyan), var(--accent));
+  border-radius: 3px;
+}
+
+.jr-audio .rhap_progress-indicator {
+  width: 11px;
+  height: 11px;
+  top: -3.5px;
+  margin-left: -5.5px;
+  background: #eaf4ff;
+  box-shadow: 0 0 0 3px rgba(77, 163, 255, 0.25);
+}
+
+.jr-audio .rhap_time {
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  min-width: 30px;
+  text-align: center;
+}
+
+.jr-audio .rhap_controls-section {
+  flex: none;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.jr-audio .rhap_main-controls-button {
+  color: var(--cyan);
+  font-size: 22px;
+  width: 30px;
+  height: 30px;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  transition: background 0.16s, color 0.16s;
+}
+
+.jr-audio .rhap_main-controls-button:hover {
+  color: #7ef0ea;
+  background: rgba(61, 218, 215, 0.12);
+}
+
+.jr-audio .rhap_volume-controls {
+  flex: 0 0 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.jr-audio .rhap_volume-button {
+  color: var(--text-3);
+  font-size: 16px;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  margin-right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.jr-audio .rhap_volume-container {
+  /* 必须给实宽：库里是 0 1 100px，在 flex-end 容器里会被压成 0，
+     实测音量条宽度归零、只剩一个圆点。 */
+  flex: 0 0 84px;
+  width: 84px;
+  max-width: 84px;
+}
+
+.jr-audio .rhap_volume-bar {
+  height: 3px;
+  background: rgba(143, 160, 184, 0.22);
+}
+
+.jr-audio .rhap_volume-filled {
+  background: var(--text-2);
+}
+
+.jr-audio .rhap_volume-indicator {
+  width: 9px;
+  height: 9px;
+  top: -3px;
+  margin-left: -4.5px;
+  background: #dbe6f5;
+  box-shadow: none;
+}
+
+.jr-audio .rhap_button-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 窄屏：把音量控件让给进度条。
+   手机上一行同时放时间/进度/播放/音量时，进度只剩一百来像素，
+   拖动定位手感很差——音量交给系统音量键就够了。 */
+@media (max-width: 520px) {
+  .jr-audio .rhap_volume-controls {
+    display: none;
+  }
+}
+
+.jr-audio .rhap_button-clear:focus-visible {
+  outline: 2px solid rgba(77, 163, 255, 0.6);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+@media (max-width: 640px) {
+  .share-card {
+    flex-direction: column;
+  }
+
+  .share-card-img .ant-image,
+  .share-card-img .ant-image-img {
+    width: 100% !important;
+    height: 160px !important;
+  }
+
+  .share-media {
+    width: 100%;
+  }
 }
 
 .composer-inner:focus-within {
@@ -1710,6 +2187,46 @@ body {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: clamp(10px, 1.4vw, 14px);
+}
+
+/* 模型服务的两列布局：左边主模型、右边辅助模型。
+   两列各自是一个完整的表单，互不干扰；窄屏（<900px）自动堆成一列。
+   400px 是下限：再窄一列塞不下「思考模式 + 思考深度」那一行。 */
+.model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+  gap: clamp(12px, 1.6vw, 20px);
+  align-items: start;
+}
+
+.model-col {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-m);
+  padding: clamp(12px, 1.6vw, 16px);
+  background: rgba(12, 18, 27, 0.45);
+}
+
+.model-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-1);
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+/* 跟随状态下的占位说明：高度不塌，两列底部对齐。 */
+.model-col-idle {
+  font-size: 12.5px;
+  line-height: 1.9;
+  color: var(--text-2);
+  padding: 4px 0 8px;
 }
 
 .grid-4 {
@@ -1986,10 +2503,55 @@ body {
   overflow: hidden;
 }
 
+/* 图左上角的缩放工具条：浮在画布上，不占布局高度 */
+.graph-toolbar {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(11, 16, 24, 0.82);
+  backdrop-filter: blur(6px);
+}
+
+.graph-zoom {
+  font-size: 11px;
+  color: var(--text-3);
+  min-width: 38px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 缩放滑杆：对数刻度，窄一点，不挤占工具条 */
+.graph-zoom-slider {
+  width: 104px;
+  margin: 0 2px;
+}
+
+.graph-zoom-slider .ant-slider-rail,
+.graph-zoom-slider .ant-slider-track {
+  height: 3px;
+}
+
+.graph-zoom-slider .ant-slider-handle {
+  width: 10px;
+  height: 10px;
+}
+
+/* 展开模式：把画布高度从 62vh 换成整屏，内容少变小、多给地方 */
+.graph-wrap.graph-expanded .graph-svg {
+  height: clamp(560px, calc(100vh - 150px), 1400px);
+}
+
 .graph-svg {
   display: block;
   width: 100%;
-  height: clamp(260px, 46vh, 460px);
+  height: clamp(420px, 62vh, 760px);
   cursor: grab;
   touch-action: none;
 }
@@ -2398,4 +2960,327 @@ body {
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* ---------- 文档预览弹窗（PDF / Word / HTML / 文本） ---------- */
+
+.doc-preview {
+  display: flex;
+  flex-direction: column;
+  max-height: min(78vh, 900px);
+}
+
+.doc-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(17, 24, 35, 0.6);
+  flex: none;
+}
+
+.doc-kind-tag {
+  font-size: 10.5px;
+  letter-spacing: 0.5px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgba(77, 163, 255, 0.14);
+  color: #7fb4ff;
+}
+
+.doc-preview-spacer {
+  flex: 1;
+}
+
+.doc-preview-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: #0b1017;
+  display: flex;
+  flex-direction: column;
+}
+
+.doc-frame {
+  width: 100%;
+  flex: 1;
+  min-height: min(66vh, 760px);
+  border: none;
+  background: #0f1620;
+  display: block;
+}
+
+.doc-text {
+  margin: 0;
+  padding: 20px 24px;
+  flex: 1;
+  overflow: auto;
+  background: #0f1620;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.doc-unknown {
+  flex: 1;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: var(--text-2);
+  font-size: 13px;
+  padding: 30px;
+}
+
+.doc-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(7, 10, 16, 0.66);
+  backdrop-filter: blur(2px);
+}
+
+/* ── 文档预览：缩放容器 ─────────────────────────────────────────────
+   缩放只作用在内容层，容器永远 100% 宽。
+   早期版本给 iframe 设 width:150%，内容比弹窗还宽，直接把弹窗撑破、
+   右侧按钮被挤出屏幕（用户报的问题）。CSS zoom 会参与布局计算，
+   放大后由外层 overflow:auto 提供滚动条，不会再撑破容器。 */
+.doc-zoom-box {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.doc-zoom-scroll {
+  overflow: auto;
+}
+
+.doc-zoom-inner {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 流式文档（docx / html iframe）：给它一个确定的宽度，缩放才有意义。
+   用 100% 而不是 flex:1，因为 zoom 之后百分比宽度会跟着变。 */
+.doc-frame-flow {
+  width: 100%;
+  min-height: min(66vh, 760px);
+}
+
+/* ── 表格预览 ─────────────────────────────────────────────────────── */
+.doc-table-wrap {
+  padding: 4px 0 16px;
+  min-width: 0;
+}
+
+.doc-table {
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.doc-table th,
+.doc-table td {
+  border: 1px solid var(--line);
+  padding: 5px 10px;
+  text-align: left;
+  /* 单列不撑破容器：长文本截断，完整内容悬停可见 */
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.doc-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #17202e;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.doc-table tbody tr:nth-child(even) {
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.doc-table tbody tr:hover {
+  background: rgba(77, 163, 255, 0.07);
+}
+
+/* 行号列：小、淡、不参与内容宽度竞争 */
+.doc-table-idx {
+  color: var(--text-3);
+  font-size: 11px;
+  text-align: right !important;
+  background: rgba(0, 0, 0, 0.18);
+  width: 1%;
+  user-select: none;
+}
+
+.doc-table-more {
+  padding: 10px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.doc-sep-hint {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.doc-empty {
+  padding: 40px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+/* ── 代码预览（带行号） ────────────────────────────────────────────── */
+.doc-code-wrap {
+  min-width: 0;
+}
+
+.doc-code {
+  margin: 0;
+  padding: 18px 22px;
+  background: #0f1620;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.doc-code-numbered {
+  padding: 12px 0;
+}
+
+.doc-code-line {
+  display: flex;
+  gap: 14px;
+  padding: 0 18px;
+}
+
+.doc-code-line:hover {
+  background: rgba(77, 163, 255, 0.06);
+}
+
+.doc-code-gutter {
+  flex: none;
+  width: 3.2em;
+  text-align: right;
+  color: var(--text-3);
+  opacity: 0.65;
+  user-select: none;
+}
+
+.doc-code-text {
+  white-space: pre;
+}
+
+.doc-fallback-note {
+  padding: 8px 22px;
+  font-size: 11.5px;
+  color: var(--warn, #ffc98a);
+}
+
+/* ── Markdown 预览 ────────────────────────────────────────────────── */
+.doc-markdown {
+  padding: 22px 28px 40px;
+  max-width: 900px;
+  font-size: 14px;
+  line-height: 1.85;
+}
+
+.doc-markdown h1,
+.doc-markdown h2,
+.doc-markdown h3 {
+  margin: 1.2em 0 0.5em;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.doc-markdown h1 { font-size: 1.6em; }
+.doc-markdown h2 { font-size: 1.32em; }
+.doc-markdown h3 { font-size: 1.12em; }
+
+.doc-markdown p { margin: 0.7em 0; }
+
+.doc-markdown a { color: #6cb2ff; }
+
+.doc-markdown ul,
+.doc-markdown ol { padding-left: 1.5em; margin: 0.7em 0; }
+
+.doc-markdown code {
+  background: #151d29;
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-family: var(--mono);
+  font-size: 0.92em;
+}
+
+.doc-markdown pre {
+  background: #151d29;
+  border-radius: 8px;
+  padding: 12px 14px;
+  overflow-x: auto;
+}
+
+.doc-markdown pre code {
+  background: none;
+  padding: 0;
+}
+
+.doc-markdown table {
+  border-collapse: collapse;
+  margin: 1em 0;
+}
+
+.doc-markdown th,
+.doc-markdown td {
+  border: 1px solid var(--line);
+  padding: 6px 10px;
+}
+
+.doc-markdown th { background: #17202e; }
+
+.doc-markdown blockquote {
+  margin: 1em 0;
+  padding: 0.3em 1em;
+  border-left: 3px solid var(--line-2);
+  color: var(--text-2);
+}
+
+/* ── 媒体预览 ─────────────────────────────────────────────────────── */
+.doc-media {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow: auto;
+}
+
+.doc-media img {
+  max-width: 100%;
+  max-height: min(70vh, 760px);
+  object-fit: contain;
+  border-radius: 10px;
 }
