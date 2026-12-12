@@ -345,9 +345,31 @@ func (e *Engine) AddEdge(ctx context.Context, src, rel, dst, sourceID string) er
 }
 
 // linkRelated 在后台为新记忆找最近邻并建链（Zettelkasten 式）。
+//
+// 阈值必须与「用哪种向量」绑定，不能写死一个数。
+//
+// 回归：这里原本是硬编码 0.78（按真实 embedding 模型校准的），但没配
+// embedding 时走的是内置哈希向量（Hashing Trick），它的相似度分布整体
+// 低一个量级——真实库里 79 条记忆的 3081 个两两相似度中位数只有 0.069，
+// 超过 0.78 的**只有 3 对**。于是「知识实体 75 个、记忆链接 3 条」，
+// 关系图看着很丰富，记忆之间却几乎不连。
+//
+// 现在与检索的置信闸门用同一套分模式阈值（哈希 0.22 / 真实 0.30），
+// 再乘一点余量（建链比「召回」更严格：召回错了只是多一条候选，
+// 建链错了会往图里塞一条永久的假边）。
 func (e *Engine) linkRelated(ctx context.Context, m *Memory) {
 	if len(m.vec) == 0 {
 		return
+	}
+	// 建链门槛：哈希模式 0.35，真实模型 0.55。
+	// 都比「召回闸门」高，原因是建链是**永久写入**，宁可少连几条。
+	//
+	// 0.35 是实测定的：真实库里超 0.35 的 13 对全是真相关
+	// （k8s 五条互相连、搬家三条、小狗两条），而 0.22 会捞到 115 对，
+	// 里面混着大量只是共享「用户」这个词的噪声。
+	floor := 0.55
+	if e.usingHashEmbedder {
+		floor = 0.35
 	}
 	e.mu.RLock()
 	type pair struct {
@@ -359,7 +381,7 @@ func (e *Engine) linkRelated(ctx context.Context, m *Memory) {
 		if id == m.ID {
 			continue
 		}
-		if s := store.Cosine(m.vec, v); s > 0.78 {
+		if s := store.Cosine(m.vec, v); s > floor {
 			cands = append(cands, pair{id, s})
 		}
 	}
@@ -367,8 +389,10 @@ func (e *Engine) linkRelated(ctx context.Context, m *Memory) {
 	if len(cands) == 0 {
 		return
 	}
-	// 只保留最强的 3 条边，避免图退化成全连接。
-	for i := 0; i < len(cands) && i < 3; i++ {
+	// 只保留最强的 4 条边，避免图退化成全连接。
+	// 从 3 放宽到 4 是因为哈希向量模式下阈值 0.35 只能捞到十几对，
+	// 一个话题簇（k8s 5 条、搬家 3 条）里靠后的那条常常排不进前 3。
+	for i := 0; i < len(cands) && i < 4; i++ {
 		best := i
 		for j := i + 1; j < len(cands); j++ {
 			if cands[j].sim > cands[best].sim {
@@ -381,6 +405,83 @@ func (e *Engine) linkRelated(ctx context.Context, m *Memory) {
 			 ON CONFLICT(a,b) DO UPDATE SET weight = weight + 1`,
 			m.ID, cands[i].id, cands[i].sim, store.Now())
 	}
+}
+
+// rebuildLinksKey 是「已按新阈值重建过历史链接」的幂等标记。
+const rebuildLinksKey = "rebuild_memory_links_v2"
+
+// RebuildLinks 按当前阈值给**已有**记忆补建链接（一次性历史修复）。
+//
+// 为什么需要它：linkRelated 只在新记忆写入时被调用，阈值改小之后
+// 老记忆不会自动重连。真实库里 82 条记忆只有 3 条链接，就是这个原因。
+//
+// 幂等：靠 kv 标记只跑一次；失败只返回错误，不阻止启动。
+// 只补不删：已有链接保留（它们本身没错，只是当时阈值更严）。
+func (e *Engine) RebuildLinks(ctx context.Context) (int, error) {
+	if v, ok, err := e.db.GetKV(ctx, rebuildLinksKey); err != nil {
+		return 0, err
+	} else if ok && v == "done" {
+		return 0, nil
+	}
+
+	floor := 0.55
+	if e.usingHashEmbedder {
+		floor = 0.35
+	}
+	e.mu.RLock()
+	ids := make([]string, 0, len(e.vec))
+	for id := range e.vec {
+		ids = append(ids, id)
+	}
+	vecs := make(map[string][]float32, len(ids))
+	for _, id := range ids {
+		vecs[id] = e.vec[id]
+	}
+	e.mu.RUnlock()
+
+	added := 0
+	for i, a := range ids {
+		va := vecs[a]
+		bestIdx := make([]int, 0, 4)
+		bestSim := make([]float64, 0, 4)
+		for j := i + 1; j < len(ids); j++ {
+			b := ids[j]
+			if s := store.Cosine(va, vecs[b]); s > floor {
+				// 维护一个最多 3 条的「最强邻居」小顶堆（线性版就够，3 条）
+				if len(bestIdx) < 4 {
+					bestIdx = append(bestIdx, j)
+					bestSim = append(bestSim, s)
+				} else {
+					minI := 0
+					for k := 1; k < len(bestSim); k++ {
+						if bestSim[k] < bestSim[minI] {
+							minI = k
+						}
+					}
+					if s > bestSim[minI] {
+						bestIdx[minI] = j
+						bestSim[minI] = s
+					}
+				}
+			}
+		}
+		for k, j := range bestIdx {
+			res, err := e.db.SQL().ExecContext(ctx,
+				`INSERT INTO memory_links(a, b, weight, created_at) VALUES(?,?,?,?)
+				 ON CONFLICT(a,b) DO NOTHING`,
+				a, ids[j], bestSim[k], store.Now())
+			if err != nil {
+				return added, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				added++
+			}
+		}
+	}
+	if err := e.db.SetKV(ctx, rebuildLinksKey, "done"); err != nil {
+		return added, err
+	}
+	return added, nil
 }
 
 func (e *Engine) Get(ctx context.Context, id string) (*Memory, error) {

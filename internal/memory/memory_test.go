@@ -282,3 +282,108 @@ func TestExtractEntities(t *testing.T) {
 		}
 	}
 }
+
+// TestLinkRelatedBuildsLinksInHashMode 哈希向量模式下也必须建链。
+//
+// 回归：linkRelated 的阈值原本硬编码 0.78（按真实 embedding 校准）。
+// 没配 embedding 时走内置哈希向量，相似度整体低一个量级（真实库里
+// 3081 个两两相似度的中位数只有 0.069），于是 82 条记忆只连出 3 条链接——
+// 界面上「知识实体 75 / 记忆链接 3」这种明显不合理的数字就是这么来的。
+//
+// 这个测试锁住「哈希模式下相似内容能连起来」，退回去就会 FAIL。
+func TestLinkRelatedBuildsLinksInHashMode(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+	if !e.usingHashEmbedder {
+		t.Skip("这个环境配了真实 embedding，哈希模式分支不适用")
+	}
+
+	// 三条讲同一件事的记忆 + 一条无关的
+	items := []string{
+		"用户在做一个分布式存储项目，用 Go 写的，最近在调一致性哈希",
+		"用户的分布式存储项目卡在一致性哈希的虚拟节点分配上",
+		"他那个 Go 写的分布式存储项目要用一致性哈希做分片",
+		"用户养了一只叫年糕的橘猫",
+	}
+	var ids []string
+	for _, it := range items {
+		m, err := e.Remember(ctx, RememberInput{Kind: KindSemantic, Content: it, Importance: 0.6})
+		if err != nil {
+			t.Fatalf("写入: %v", err)
+		}
+		ids = append(ids, m.ID)
+	}
+	// linkRelated 是后台 goroutine，等它写完
+	deadline := time.Now().Add(3 * time.Second)
+	var links int
+	for time.Now().Before(deadline) {
+		_ = e.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_links`).Scan(&links)
+		if links > 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if links == 0 {
+		t.Fatalf("哈希向量模式下一条链接都没建起来（阈值仍然按真实模型校准？）")
+	}
+
+	// 建出来的链接必须落在「分布式存储」那三条之间，而不是把猫也连进去
+	rows, err := e.db.SQL().QueryContext(ctx, `SELECT a, b FROM memory_links`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	catID := ids[3]
+	for rows.Next() {
+		var a, b string
+		if err := rows.Scan(&a, &b); err != nil {
+			t.Fatal(err)
+		}
+		if a == catID || b == catID {
+			t.Fatalf("无关的记忆（猫）被连进了存储项目的链里: %s-%s", a, b)
+		}
+	}
+}
+
+// TestRebuildLinksIsIdempotent 历史链接补建必须只跑一次。
+//
+// 它在进程启动时被调用（main.go），如果不幂等，每次重启都会往
+// memory_links 里重复 INSERT，链接权重与计数会虚高。
+func TestRebuildLinksIsIdempotent(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+	for _, it := range []string{
+		"用户在做一个分布式存储项目，用 Go 写的，最近在调一致性哈希",
+		"用户的分布式存储项目卡在一致性哈希的虚拟节点分配上",
+	} {
+		if _, err := e.Remember(ctx, RememberInput{Kind: KindSemantic, Content: it}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond) // 等 linkRelated 后台跑完
+
+	count := func() int {
+		var n int
+		_ = e.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM memory_links`).Scan(&n)
+		return n
+	}
+	before := count()
+	// 第一次调用会补建，第二次必须直接返回 0
+	if _, err := e.RebuildLinks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mid := count()
+	added, err := e.RebuildLinks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 0 {
+		t.Errorf("第二次补建应当返回 0，实际 %d", added)
+	}
+	if count() != mid {
+		t.Errorf("重复调用改变了链接数：%d → %d", mid, count())
+	}
+	if mid < before {
+		t.Errorf("补建后链接反而变少了：%d → %d", before, mid)
+	}
+}

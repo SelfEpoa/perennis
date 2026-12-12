@@ -78,6 +78,16 @@ func main() {
 		log.Fatalf("初始化记忆系统失败: %v", err)
 	}
 	log.Printf("记忆库已加载: %d 条索引", memEngine.StatsCount())
+	// 历史链接的一次性补建（幂等，靠 kv 标记）。
+	//
+	// linkRelated 只在新记忆写入时跑，所以建链阈值调整之后老记忆不会自动重连。
+	// 真实库里曾经 82 条记忆只有 3 条链接（阈值按真实 embedding 校准，
+	// 而当时跑的是哈希向量），关系图看着丰富、记忆之间却几乎不连。
+	if n, err := memEngine.RebuildLinks(context.Background()); err != nil {
+		log.Printf("补建记忆链接失败（不影响启动）：%v", err)
+	} else if n > 0 {
+		log.Printf("已补建 %d 条记忆链接", n)
+	}
 
 	mindRepo := mind.NewRepo(db)
 	if st, err := mindRepo.Load(context.Background()); err == nil {
