@@ -92,10 +92,11 @@ JSON 抽取全部手写，**没有引入任何 NLP / 向量 / 检索库**。
 | 构建编排 | `Makefile` | `make build` = 前端 `vite build` → Go `build`；`build-go` 只编后端 |
 | 容器 | 多阶段 `Dockerfile` | `node:20-alpine`（构建前端）→ `golang:1.23-alpine`（编二进制）→ `alpine:3.20`（运行，~20 MB） |
 | 交叉编译 | `make build-all` | linux/darwin/windows × amd64/arm64，全部 `CGO_ENABLED=0` |
-| 版本控制 | 未 `git init` | 项目目录尚未纳入 git |
+| 版本控制 | 已 `git init`（MIT） | 提交需用户提供凭证（环境内无 SSH key / gh / PAT） |
 
-产物尺寸：二进制 19.5 MB，其中内嵌前端 2.0 MB（首屏 JS 1.21 MB / gzip 387 KB +
-按需 chunk 308 KB + xlsx 500 KB + CSS 47 KB / gzip 11 KB）。
+产物尺寸：二进制 **13.3 MB**（`make build`，`-s -w` 剥离符号；未剥离约 18.6 MB），
+其中内嵌前端 2.0 MB（首屏 JS 1.21 MB / gzip 387 KB + 按需 chunk 308 KB / gzip 96 KB +
+xlsx 500 KB / gzip 162 KB + CSS 47 KB / gzip 11 KB）。
 
 ---
 
@@ -586,7 +587,7 @@ make test                  # 两者都跑
 
 ```bash
 # 构建（前后端一体）
-make build                    # → bin/jarvis（19 MB，单文件）
+make build                    # → bin/jarvis（13.3 MB，单文件）
 
 # 运行
 ./bin/jarvis -addr 0.0.0.0:8080
