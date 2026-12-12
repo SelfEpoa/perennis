@@ -150,10 +150,12 @@ docker run -d -p 8080:8080 \
 
 | 面板 | 说明 |
 |---|---|
-| **对话** | 流式输出 + 可折叠的推理过程 + 工具调用卡片 + Markdown 正文 |
+| **对话** | 流式输出 + 可折叠的推理过程 + 工具调用卡片 + 分享卡片 + 文档预览 |
 | **内在** | 大五人格、PAD 情绪坐标、关系向量、演化折线图、表达基调 |
 | **记忆** | 全部记忆浏览/编辑/置顶/归档、语义检索、实体关系图（可拖拽）、遗忘曲线 |
-| **设置** | 模型协议与凭据、人格基底、主动性开关、测试连接 |
+| **设置** | 两列布局：左列模型协议与凭据，右列人格基底 / 主动性 / 工具开关 |
+
+### 对话
 
 ![对话](docs/screenshots/chat.png)
 
@@ -172,12 +174,51 @@ docker run -d -p 8080:8080 \
 推理过程与工具轨迹都**持久化**（`messages.thought` / `messages.tools_json`），
 刷新页面后仍能看到当时是怎么想的、调了什么工具。
 
+### 推理与工具
+
+`bash` 是真执行而不是模拟：命令在服务端 shell 里跑，stdout / stderr / 退出码回填到
+工具卡片，超时会杀掉进程并保留已产生的输出。
+
 ![推理过程与工具调用](docs/screenshots/reasoning.png)
+
+![bash 与 share 的参数和返回](docs/screenshots/tool-call.png)
+
+### 分享与预览
+
+模型可以主动把产物交到你手里——视频、音频、PDF、Word、网页、图片都行。
+卡片里直接播放或打开，中介文件复制到 `data/uploads/`，默认不会暴露服务器路径。
+
+![多格式分享卡片](docs/screenshots/share-cards.png)
+
+点开预览：Word / PDF / 图片 / 音视频走各自的渲染器，表格与纯文本走通用表格视图，
+支持 75% / 100% / 125% / 150% 缩放（用 CSS `zoom`，会参与布局，容器内滚动而不是溢出裁切）。
+预览形态由模型在 `share.preview` 里显式指定，前端再按扩展名 / MIME / 内容嗅探兜底——
+因为导出的 `.xls` 常常其实是 HTML 表格、`.log` 可能是 JSON，模型读过内容比扩展名可靠。
+
+![Word 预览](docs/screenshots/preview-docx.png)
+
+### 内在与记忆
 
 <p align="center">
   <img src="docs/screenshots/mind.png" width="49%" />
   <img src="docs/screenshots/memory.png" width="49%" />
 </p>
+
+记忆面板顶部是分层计数与标签页（全部 / 情景 / 语义 / 反思 / 归档），
+支持按语义检索、置顶、编辑、归档；右侧关系图可拖拽、可缩放，点击节点只保留它和直连邻居。
+
+![记忆列表](docs/screenshots/memory-list.png)
+
+### 设置
+
+两列排布：左列是模型端点（协议、base_url、模型、Key、推理控件、测试连接），
+右列是人格基底、主动性配额、工具开关与当前生效的 shell。
+推理控件的形状由该端点自己的协议决定：OpenAI 只有 `reasoning_effort`，
+Anthropic 是 `thinking_mode` / `anthropic_effort` / `thinking_budget` 三旋钮。
+
+![设置](docs/screenshots/settings.png)
+
+![工具与人格设置](docs/screenshots/settings-tools.png)
 
 ### 屏幕自适应
 
@@ -212,6 +253,9 @@ docker run -d -p 8080:8080 \
 | `calculate` | 精确数学计算（递归下降求值器） |
 | `fetch` | 抓取网页正文（含 SSRF 防护） |
 | `memory_stats` | 查看自己记忆库的规模与构成 |
+| `bash` | 在用户终端里真跑一条命令（stdout / stderr / 退出码，超时可杀） |
+| `share` | 主动交付产物：图片 / 音频 / 视频 / 文件 / 网页，可指定预览方式 |
+| `see_image` / `hear_audio` / `watch_video` | 把图片 / 音频 / 视频真正读进上下文（模型需支持对应模态） |
 
 ---
 
@@ -263,6 +307,9 @@ go test ./internal/e2e/       # HTTP → agent → 记忆 → 状态的完整链
 
 端到端测试用假 LLM 跑真实的 store / memory / mind / agent / server，
 所以不需要任何 API Key 也能验证整条链路。
+
+全量 **143 个测试函数**（agent 44 / llm 23 / shell 19 / memory 15 / e2e 12 / mind 11 /
+config 10 / store 9），`go vet` 与 `gofmt` 均无告警。
 
 ---
 
