@@ -3429,3 +3429,31 @@ body {
     display: none;
   }
 }
+
+/* ── 预览弹窗标题栏 ────────────────────────────────────────────────
+   之前用 antd 的 <Space>（不换行）+ 一个 max-width:52vw 的文件名，
+   窄屏上「文件名 + 类型标签 + 由 AI 指定」三者宽度之和超过标题区，
+   结果「由 AI 指定」被裁掉一半（320px 实测）。
+   改成 flex：文件名是唯一可收缩项，标签一律不压扁。 */
+.doc-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.doc-title-name {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-title-tag {
+  flex: none;
+  font-size: 10px;
+  margin-inline-end: 0;
+  white-space: nowrap;
+}

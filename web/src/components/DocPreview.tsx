@@ -374,20 +374,21 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
       onCancel={onClose}
       width="min(1180px, 94vw)"
       title={
-        <Space size={8}>
+        // 用 flex 而不是 antd 的 Space：Space 不换行，窄屏上文件名 + 两个标签
+        // 必然溢出（320px 实测「由 AI 指定」被切掉一半）。
+        // 文件名可收缩（min-width:0 + ellipsis），标签 flex:none 不被压扁。
+        <div className="doc-title">
           {docIcon(shown)}
-          <span style={{ maxWidth: '52vw', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {filename}
-          </span>
-          <Tag style={{ fontSize: 10, marginInlineStart: 4 }}>{KIND_LABEL[shown] || '文件'}</Tag>
+          <span className="doc-title-name">{filename}</span>
+          <Tag className="doc-title-tag">{KIND_LABEL[shown] || '文件'}</Tag>
           {modelChoiceHonored && (
             <Tooltip title="这个预览方式由贾维斯按文件内容指定，而不是仅凭扩展名">
-              <Tag color="blue" style={{ fontSize: 10 }}>
+              <Tag color="blue" className="doc-title-tag">
                 由 AI 指定
               </Tag>
             </Tooltip>
           )}
-        </Space>
+        </div>
       }
       footer={
         <Space>
