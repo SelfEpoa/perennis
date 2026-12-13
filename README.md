@@ -198,7 +198,16 @@ docker run -d -p 8080:8080 \
 预览形态由模型在 `share.preview` 里显式指定，前端再按扩展名 / MIME / 内容嗅探兜底——
 因为导出的 `.xls` 常常其实是 HTML 表格、`.log` 可能是 JSON，模型读过内容比扩展名可靠。
 
-![Word 预览](docs/screenshots/preview-docx.png)
+<p align="center">
+  <img src="docs/screenshots/preview-docx.png" width="49%" />
+  <img src="docs/screenshots/preview-xlsx.png" width="49%" />
+</p>
+
+网页预览是可以**真点**的：iframe 只给 `allow-scripts`（不给 `allow-same-origin`，
+两者共存等于没沙箱），所以网页里的脚本、表单、弹窗都能用，但它读不到本站的
+cookie / localStorage / DOM。工具栏有「允许脚本」开关，拿不准时可以关掉回到纯静态渲染。
+
+![网页预览](docs/screenshots/preview-html.png)
 
 ### 内在与记忆
 
@@ -314,7 +323,7 @@ go test ./internal/e2e/       # HTTP → agent → 记忆 → 状态的完整链
 端到端测试用假 LLM 跑真实的 store / memory / mind / agent / server，
 所以不需要任何 API Key 也能验证整条链路。
 
-全量 **149 个测试函数**（agent 45 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
+全量 **150 个测试函数**（agent 46 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
 config 10 / store 9 / server 3），`go vet` 与 `gofmt` 均无告警。
 
 ---
