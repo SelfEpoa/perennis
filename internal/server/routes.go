@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1042,6 +1043,26 @@ func hasContentHash(name string) bool {
 	return true
 }
 
+// shouldSPAFallback 判断一个未命中的路径该不该回退到 index.html。
+//
+// SPA 回退只应作用于**前端路由**（/chat、/memory 这类）。对静态资源
+// （带扩展名的，如 /assets/index-OLD.css）必须返回 404——
+// 否则浏览器会拿到一份 HTML 却当 CSS/JS 解析，表现是**样式整体消失**：
+// 页面结构还在，但排版全无，看起来就像某个区域被压成一条线。
+//
+// 这个 bug 实际发生过：部署新版本后浏览器仍拿着旧 index.html，
+// 去请求已经删掉的旧 CSS，服务端回 200 + HTML，页面样式全丢。
+// 正确的行为是回 404，让浏览器知道"这个资源不存在"，配合
+// no-cache 的 index.html 就能自然恢复。
+func shouldSPAFallback(p string) bool {
+	// 有扩展名的当作静态资源（.html 本身除外，它就该 200/404 由 FS 决定）
+	ext := path.Ext(p)
+	if ext == "" || ext == ".html" {
+		return true
+	}
+	return false
+}
+
 func spaFS(fsys fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(fsys))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1050,7 +1071,12 @@ func spaFS(fsys fs.FS) http.Handler {
 			p = "index.html"
 		}
 		if _, err := fs.Stat(fsys, p); err != nil {
-			// SPA 回退：任何未知路径都交给前端路由
+			if !shouldSPAFallback(p) {
+				// 静态资源缺失：明确 404，不要拿 HTML 冒充
+				http.NotFound(w, r)
+				return
+			}
+			// 前端路由：回退到 index.html
 			p = "index.html"
 			r = r.Clone(r.Context())
 			r.URL.Path = "/"
@@ -1066,6 +1092,11 @@ func spaFileServer(dir string) http.Handler {
 		p := filepath.Join(dir, filepath.Clean("/"+r.URL.Path))
 		st, err := os.Stat(p)
 		if err != nil || st.IsDir() {
+			if !shouldSPAFallback(strings.TrimPrefix(r.URL.Path, "/")) {
+				// 同 spaFS：静态资源缺失就 404，别拿 HTML 冒充 CSS/JS
+				http.NotFound(w, r)
+				return
+			}
 			setStaticCacheHeaders(w.Header(), "index.html")
 			http.ServeFile(w, r, filepath.Join(dir, "index.html"))
 			return

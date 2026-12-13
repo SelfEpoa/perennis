@@ -3129,66 +3129,40 @@ body {
   min-height: min(66vh, 760px);
 }
 
-/* ── 窄屏下的网页 / 文档：保底可用宽度，不够就横向滚动 ──────────────
-   问题：弹窗宽 min(1180px, 94vw)，减去内边距后，320px 手机上 iframe 只剩
-   251px，266px 老设备只剩 200px。而分享来的网页基本是桌面排版
-   （max-width:640px + padding 32px + font-size 22px），压到 200px 后
-   每行只放得下 2~3 个汉字——看起来就像「内容被拉成一条竖线」。
+/* ── 网页 / 文档预览：保底宽度，宁可横向滚动也不压缩内容 ────────────
+ *
+ * 背景：分享来的网页基本都是桌面排版（max-width:640px 卡片 + 22px 字号）。
+ * 弹窗在窄屏上只给 iframe 一百多像素时，一个字就占满一行，整页看起来
+ * 像一根竖条——用户报过两次。
+ *
+ * 关键教训：保底宽度必须钉在 **iframe 自己**身上。
+ * 之前只给父层 .doc-zoom-inner 设 min-width，结果一旦父链上任何一层
+ * 是 flex 且允许收缩（或某个媒体查询把它改回 0），iframe 依旧被压扁，
+ * 而 min-width 看起来"明明写了"。钉在自己身上没有传导问题。
+ *
+ * 360px 的依据：主流手机逻辑宽度 360~430，16px 正文约 22 字/行。
+ * 更窄的设备横向滚动，这是移动端看桌面网页的标准处理。
+ */
+.doc-zoom-flow > .doc-zoom-inner > .doc-frame-flow {
+  width: 100%;
+  /* 唯一需要保证的一行 */
+  min-width: 360px;
+  height: 100%;
+  min-height: min(66vh, 760px);
+}
 
-   修法：给内容层一个**保底宽度**，低于它就出横向滚动条，而不是继续压缩。
-   这是移动端看桌面网页的标准做法，比把字号压小/把排版重排都靠谱。
-   360px 的依据：主流手机逻辑宽度 360~430，360 能保证 16px 正文约 22 字/行。
-   用 min(360px, 100%) 保护，避免容器本身就比 360 宽时出现无意义滚动。 */
+/* 内容比容器宽时在容器内滚动，且让滚动条在深色背景上可见 */
 .doc-zoom-flow {
   overflow-x: auto;
   overflow-y: hidden;
+  scrollbar-width: thin;
 }
-
 .doc-zoom-flow > .doc-zoom-inner {
-  /* 不要 flex:1——那会让内容跟着容器一起缩；
-     auto 让它按内容/保底宽度撑开，超出部分交给外层滚动。
-     min-width 必须写死绝对值：写成 min(360px,100%) 时，百分比会先按
-     父容器（251px）解析，取 min 后还是 251px——等于没写。 */
+  /* 不再用 flex:1（那会让内容跟着容器缩）；
+     交给 auto，宽度由 iframe 的 min-width 撑开 */
   flex: 0 0 auto;
   width: 100%;
-  /* 窄屏保底 300：16px 正文约 19 字/行，仍可正常阅读；
-     比 320 少一点是为了让 390px 的手机（弹窗内宽 317）
-     刚好不产生滚动条。实测 320 时 boxOver=3，300 时 0。 */
-  min-width: 300px;
-}
-
-/* 屏幕够宽时把保底值提到 360：360 是主流手机的逻辑宽度，
-   16px 正文约 22 字/行，是阅读舒适的下限。
-   阈值取 400 而不是 360：390px 手机的弹窗内宽只有 317px，
-   此时用 360 反而多出 43px 的无谓滚动（实测 boxOver=43）。 */
-@media (min-width: 400px) {
-  .doc-zoom-flow > .doc-zoom-inner {
-    min-width: 360px;
-  }
-}
-
-/* 360~399 的窗口（弹窗内宽约 300~340）：保底 300 就能铺满，不必滚动 */
-@media (min-width: 360px) and (max-width: 399px) {
-  .doc-zoom-flow > .doc-zoom-inner {
-    min-width: 300px;
-  }
-}
-
-/* 容器本身比保底值还宽时（桌面端），不要多撑滚动条：
-   min() 在这里是正确的——百分比按父容器解析，两者取小。 */
-@media (min-width: 768px) {
-  .doc-zoom-flow > .doc-zoom-inner {
-    min-width: 0;
-    width: 100%;
-  }
-}
-
-.doc-zoom-flow > .doc-zoom-inner > .doc-frame-flow {
-  /* iframe 跟随内容层宽度，而不是反过来把内容层压缩 */
-  width: 100%;
   min-width: 0;
-  height: 100%;
-  min-height: min(66vh, 760px);
 }
 
 /* ── 表格预览 ─────────────────────────────────────────────────────── */
