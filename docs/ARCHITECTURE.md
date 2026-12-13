@@ -587,8 +587,8 @@ React 卸载整棵树 → 黑屏。修法：API 层所有列表强制返回 `[]`
 
 ## 8. 测试
 
-150 个测试函数（agent 46 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
-config 10 / store 9 / server 3），分层：
+154 个测试函数（agent 46 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
+config 10 / store 9 / server 7），分层：
 
 | 层 | 位置 | 说明 |
 |---|---|---|
