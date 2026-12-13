@@ -38,6 +38,48 @@ function download(url: string, name: string) {
   el.remove()
 }
 
+/**
+ * 把 MIME 折成卡片上能读的短标签。
+ *
+ * 直接显示 `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`
+ * 在手机上会占掉半张卡片，把「下载」挤到第二行并与它重叠。
+ * 用户真正关心的是「这是什么」，不是完整媒体类型；
+ * 完整值仍保留在 title 属性里，鼠标悬停 / 长按可看。
+ */
+const MIME_LABEL: Record<string, string> = {
+  'application/pdf': 'PDF',
+  'application/json': 'JSON',
+  'application/zip': 'ZIP',
+  'application/xml': 'XML',
+  'application/msword': 'Word',
+  'application/vnd.ms-excel': 'Excel',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'Excel',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PPT',
+  'application/vnd.oasis.opendocument.spreadsheet': '表格',
+  'text/html': 'HTML',
+  'text/css': 'CSS',
+  'text/javascript': 'JS',
+  'text/plain': '文本',
+  'text/csv': 'CSV',
+  'text/tab-separated-values': 'TSV',
+  'text/markdown': 'Markdown',
+  'image/svg+xml': 'SVG',
+}
+
+function shortMime(mime?: string): string {
+  if (!mime) return ''
+  const key = mime.toLowerCase().split(';')[0].trim()
+  if (MIME_LABEL[key]) return MIME_LABEL[key]
+  // image/png → PNG（短类型直接取子类型大写）
+  const slash = key.indexOf('/')
+  if (slash > 0) {
+    const sub = key.slice(slash + 1)
+    if (sub.length <= 8) return sub.toUpperCase()
+  }
+  return key.slice(0, 16)
+}
+
 /** 是否是可以直接内联预览的图片资源。 */
 function isImage(s: Share) {
   return s.kind === 'image'
@@ -135,7 +177,11 @@ function ShareCard({ s }: { s: Share }) {
             <AudioOutlined /> 音频
           </span>
           {s.size ? <span>{fmtSize(s.size)}</span> : null}
-          {s.mime && <span className="share-mime">{s.mime}</span>}
+          {s.mime && (
+              <span className="share-mime" title={s.mime}>
+                {shortMime(s.mime)}
+              </span>
+            )}
           <a
             className="share-action"
             href={s.url}
@@ -215,7 +261,11 @@ function ShareCard({ s }: { s: Share }) {
             <FileOutlined /> 文件
           </span>
           {s.size ? <span>{fmtSize(s.size)}</span> : null}
-          {s.mime && <span className="share-mime">{s.mime}</span>}
+          {s.mime && (
+              <span className="share-mime" title={s.mime}>
+                {shortMime(s.mime)}
+              </span>
+            )}
           <span className="share-action">
             <DownloadOutlined /> 下载
           </span>
@@ -255,7 +305,11 @@ function DocCard({ s }: { s: Share }) {
               <EyeOutlined /> 点开预览
             </span>
             {s.size ? <span>{fmtSize(s.size)}</span> : null}
-            {s.mime && <span className="share-mime">{s.mime}</span>}
+            {s.mime && (
+              <span className="share-mime" title={s.mime}>
+                {shortMime(s.mime)}
+              </span>
+            )}
             <a
               className="share-action"
               href={s.url}

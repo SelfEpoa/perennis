@@ -388,8 +388,13 @@ func normalizePreview(s string) string {
 	switch v {
 	case "":
 		return ""
-	case "spreadsheet", "sheet", "excel", "xlsx", "xls", "grid":
+	case "spreadsheet", "sheet", "excel", "grid":
 		return "table"
+	// xlsx / xls / ods 是 **ZIP 二进制容器**，不能归一到 table——
+	// table 在前端的语义是「分隔文本表格」，会走 fetch().text() 把 ZIP
+	// 当字符读，整表乱码。这里返回空，让前端按扩展名/MIME 走表格解析器。
+	case "xlsx", "xls", "xlsm", "xlsb", "ods":
+		return ""
 	case "plain", "txt", "plaintext", "log":
 		return "text"
 	case "source", "program", "snippet":

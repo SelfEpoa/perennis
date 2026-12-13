@@ -522,6 +522,17 @@ body {
    正文左对齐而不是缩成一列气泡——这样长文、代码、表格都不会被挤成窄条。
 */
 
+/* 对话区外层：承载滚动区 + 浮在它上面的「回到底部」按钮。
+   按钮必须在这个非滚动层上定位（absolute），否则会随内容一起滚动，
+   并且会骑在途经的可点击元素上（曾经盖住分享卡片的「下载」）。 */
+.chat-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .chat-wrap {
   flex: 1;
   overflow-y: auto;
@@ -1773,6 +1784,7 @@ body {
   font-size: 10.5px;
   color: var(--text-3);
   margin-top: 2px;
+  min-width: 0;
 }
 
 .share-kind {
@@ -1780,13 +1792,22 @@ body {
   align-items: center;
   gap: 4px;
   color: #7fb4ff;
+  flex: none;
 }
 
+/* MIME 是整张卡片上最不重要、又最长的一段文字
+   （application/vnd.openxmlformats-officedocument.spreadsheetml.sheet 这种）。
+   它必须是**唯一允许被压缩的那一个**：以前 max-width:180px 写死，
+   在 334px 宽的手机卡片上占掉一半，把「下载」挤到第二行并与它重叠。
+   现在给 flex:0 1 auto + min-width:0，让它先缩；其它项一律 flex:none
+   不参与收缩。 */
 .share-site,
 .share-mime {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 180px;
 }
 
@@ -1797,6 +1818,8 @@ body {
   color: var(--text-2);
   text-decoration: none;
   margin-left: auto;
+  flex: none;
+  white-space: nowrap;
 }
 
 .share-action:hover {
@@ -2978,6 +3001,18 @@ body {
   border-bottom: 1px solid var(--line);
   background: rgba(17, 24, 35, 0.6);
   flex: none;
+  /* 窄屏下不换行、不把控件挤到换行；宁可自己横向滚动 */
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+/* 工具栏里的子元素不允许被压扁——否则「网页」标签会被挤成竖排两行，
+   缩放控件会被裁到只剩半个数字（窄屏实训过的 bug）。 */
+.doc-preview-bar > * {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .doc-kind-tag {
@@ -2987,10 +3022,12 @@ body {
   border-radius: 5px;
   background: rgba(77, 163, 255, 0.14);
   color: #7fb4ff;
+  white-space: nowrap;
 }
 
 .doc-preview-spacer {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 /* 「允许脚本」开关：跟在缩放控件左边的轻量内联控件 */
@@ -3294,4 +3331,39 @@ body {
   max-height: min(70vh, 760px);
   object-fit: contain;
   border-radius: 10px;
+}
+
+/* ── 窄屏预览工具栏（H5 / 小手机）─────────────────────────────────
+   320px 宽的设备上，整条工具栏需要 369px：类型标签 44 + 允许脚本 80 +
+   缩放控件 192 + 重载 22 + 间距。硬塞进去的后果是「网页」被挤成竖排两行、
+   缩放档位被裁到只剩「15」，并且 body 出现横向滚动条。
+   这里按宽度分级收起：分层信息在窄屏本来也读不清，优先保证
+   ① 类型看得懂 ② 能缩放 ③ 能重载。 */
+@media (max-width: 520px) {
+  .doc-preview-bar {
+    gap: 8px;
+    padding: 6px 10px;
+  }
+  /* 「允许脚本」只留开关，文字藏起来（开关本身有 tooltip 说明） */
+  .doc-script-toggle > span:not(.ant-switch) {
+    display: none;
+  }
+  /* 缩放档位从 4 档减到 3 档：150% 在窄屏只会更糟，直接不给 */
+  .doc-preview-bar .ant-segmented-item:nth-child(4) {
+    display: none;
+  }
+  .doc-preview-bar .ant-segmented-item-label {
+    min-height: 22px;
+    line-height: 22px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+}
+
+/* 极窄（≤380px）：缩放控件整体藏起，用双指缩放代替。
+   宁可没有按钮，也不要一个被裁掉一半的按钮。 */
+@media (max-width: 380px) {
+  .doc-preview-bar .ant-segmented {
+    display: none;
+  }
 }

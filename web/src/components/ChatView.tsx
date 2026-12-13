@@ -202,7 +202,7 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
   const streaming = live.thinking || !!live.draft
 
   return (
-    <>
+    <div className="chat-area">
       <div className="chat-wrap" ref={scrollRef}>
         {isEmpty && !streaming ? (
           <EmptyState onPick={(t) => onSend(t)} hasKey={hasKey} />
@@ -218,12 +218,19 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
             <div style={{ height: 8 }} />
           </div>
         )}
-        {showJump && (
-          <button className="scroll-bottom" onClick={jumpToBottom} title="回到最新">
-            <ArrowDownOutlined />
-          </button>
-        )}
       </div>
+
+      {/* 「回到最新」放在滚动容器**外面**。
+          以前它是 .chat-wrap 的子节点（absolute 定位于滚动区右下角），
+          结果题目浮在聊天内容上方：滑到有分享卡片的位置时，正好盖住
+          卡片右下角的「下载」链接（平行屏幕上实测按钮 y=692、
+          下载 y=691，完全重叠，点不到）。
+          放到外面之后它只遮住滚动区的空白边角，永远不会骑在可点击元素上。 */}
+      {showJump && (
+        <button className="scroll-bottom" onClick={jumpToBottom} title="回到最新">
+          <ArrowDownOutlined />
+        </button>
+      )}
 
       <div className="composer">
         {(atts.length > 0 || uploading > 0) && (
@@ -290,7 +297,7 @@ export default function ChatView({ messages, live, name, thinking, hasKey, onSen
           <span>附件只发元数据，{name} 按自己支持的模态去读取</span>
         </div>
       </div>
-    </>
+    </div>
   )
 }
 

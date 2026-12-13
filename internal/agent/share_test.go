@@ -134,7 +134,12 @@ func TestSharePreviewHint(t *testing.T) {
 		// 同义词要折回枚举值，不能因为模型写了近义词就丢掉它读过内容的信息
 		{"spreadsheet", "table"},
 		{"excel", "table"},
-		{"xlsx", "table"},
+		// xlsx/xls/ods 是 ZIP 二进制容器，不能当 table（文本表格）——
+		// 那会让前端 fetch().text() 把 ZIP 当字符读，整表乱码。
+		// 返回空串让前端按扩展名走 SheetJS 解析。
+		{"xlsx", ""},
+		{"xls", ""},
+		{"ods", ""},
 		{"plain", "text"},
 		{"txt", "text"},
 		{"log", "text"},
@@ -211,6 +216,30 @@ func TestGuessMediaMimeCoversDocsAndWeb(t *testing.T) {
 	for name, want := range cases {
 		if got := guessMediaMime(name); got != want {
 			t.Errorf("guessMediaMime(%q) = %q，期望 %q", name, got, want)
+		}
+	}
+}
+
+// 二进制表格容器（xlsx/xls/ods 都是 ZIP）绝不能归一成 "table"：
+// table 在前端意味着「分隔文本表格」，会走 fetch().text() 把 ZIP 当字符读，
+// 结果是整表乱码。这条曾经真实发生过——模型对 .xlsx 填 preview="xlsx"，
+// 后端归一成 table，前端就渲染出一屏 PK\x03\x04。
+func TestNormalizePreviewKeepsBinaryContainersOutOfTable(t *testing.T) {
+	for _, in := range []string{"xlsx", "xls", "xlsm", "xlsb", "ods", "XLSX", ".xlsx"} {
+		if got := normalizePreview(in); got != "" {
+			t.Errorf("normalizePreview(%q) = %q，二进制表格应返回空串让前端按扩展名走 sheet", in, got)
+		}
+	}
+	// 纯文本表格仍应通过：这是正常路径，不能一起改坏。
+	// csv / tsv 保留原值（前端要用它决定分隔符），其余归一到 table。
+	for _, in := range []string{"table", "sheet", "excel", "grid"} {
+		if got := normalizePreview(in); got != "table" {
+			t.Errorf("normalizePreview(%q) = %q，应为 table", in, got)
+		}
+	}
+	for _, in := range []string{"csv", "tsv"} {
+		if got := normalizePreview(in); got != in {
+			t.Errorf("normalizePreview(%q) = %q，应保留原值（前端据此选分隔符）", in, got)
 		}
 	}
 }

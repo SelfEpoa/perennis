@@ -119,6 +119,26 @@ export function kindFromPreview(p?: string): DocKind | null {
   return null
 }
 
+/**
+ * 把「模型指定的格式」与「扩展名/MIME 推断」合并成最终类型。
+ *
+ * 模型的话通常更准（它读过内容），但有一类情况必须听文件的：
+ * **二进制表格容器**（.xlsx/.xls/.ods 是 ZIP 包）不能被当成 `table`。
+ * `table` 在预览里是「分隔文本表格」的意思，会走 `fetch().text()` 把
+ * ZIP 当字符读，结果是整表乱码。模型看到表格就填 `table` 很常见，
+ * 所以这里做一次类型矫正：二进制表格一律走 `sheet`（SheetJS 解析）。
+ * docx / pdf 同理，它们都不能当文本读。
+ */
+export function resolveKind(preview?: string, mime?: string, name?: string): DocKind | null {
+  const fromModel = kindFromPreview(preview)
+  const byFile = docKindOf(mime, name)
+  if (!fromModel) return byFile
+  const binaryContainer = byFile === 'sheet' || byFile === 'docx' || byFile === 'pdf'
+  const textish = fromModel === 'table' || fromModel === 'text' || fromModel === 'code' || fromModel === 'json'
+  if (binaryContainer && textish) return byFile
+  return fromModel
+}
+
 /** 按 MIME 与扩展名判断文档类型（模型没给提示时的兜底）。 */
 export function docKindOf(mime?: string, name?: string): DocKind {
   const m = (mime || '').toLowerCase()
@@ -207,7 +227,13 @@ interface Props {
 
 export default function DocPreview({ open, url, title, mime, preview, onClose }: Props) {
   // 最终采用的类型：模型说的 > 扩展名/MIME > 加载后嗅探
-  const explicit = useMemo(() => kindFromPreview(preview), [preview])
+  const explicit = useMemo(() => resolveKind(preview, mime, title), [preview, mime, title])
+  // 模型指定了一个格式、但被文件类型矫正掉了（比如给 .xlsx 填 table），
+  // 这时不应再显示「由 AI 指定」——实际生效的不是它的选择。
+  const modelChoiceHonored = useMemo(
+    () => !!kindFromPreview(preview) && kindFromPreview(preview) === explicit,
+    [preview, explicit],
+  )
   const guessed = useMemo(() => docKindOf(mime, title), [mime, title])
   const [kind, setKind] = useState<DocKind>(explicit ?? guessed)
   const [loading, setLoading] = useState(false)
@@ -354,7 +380,7 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
             {filename}
           </span>
           <Tag style={{ fontSize: 10, marginInlineStart: 4 }}>{KIND_LABEL[shown] || '文件'}</Tag>
-          {explicit && (
+          {modelChoiceHonored && (
             <Tooltip title="这个预览方式由贾维斯按文件内容指定，而不是仅凭扩展名">
               <Tag color="blue" style={{ fontSize: 10 }}>
                 由 AI 指定
