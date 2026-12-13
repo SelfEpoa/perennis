@@ -3129,6 +3129,68 @@ body {
   min-height: min(66vh, 760px);
 }
 
+/* ── 窄屏下的网页 / 文档：保底可用宽度，不够就横向滚动 ──────────────
+   问题：弹窗宽 min(1180px, 94vw)，减去内边距后，320px 手机上 iframe 只剩
+   251px，266px 老设备只剩 200px。而分享来的网页基本是桌面排版
+   （max-width:640px + padding 32px + font-size 22px），压到 200px 后
+   每行只放得下 2~3 个汉字——看起来就像「内容被拉成一条竖线」。
+
+   修法：给内容层一个**保底宽度**，低于它就出横向滚动条，而不是继续压缩。
+   这是移动端看桌面网页的标准做法，比把字号压小/把排版重排都靠谱。
+   360px 的依据：主流手机逻辑宽度 360~430，360 能保证 16px 正文约 22 字/行。
+   用 min(360px, 100%) 保护，避免容器本身就比 360 宽时出现无意义滚动。 */
+.doc-zoom-flow {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.doc-zoom-flow > .doc-zoom-inner {
+  /* 不要 flex:1——那会让内容跟着容器一起缩；
+     auto 让它按内容/保底宽度撑开，超出部分交给外层滚动。
+     min-width 必须写死绝对值：写成 min(360px,100%) 时，百分比会先按
+     父容器（251px）解析，取 min 后还是 251px——等于没写。 */
+  flex: 0 0 auto;
+  width: 100%;
+  /* 窄屏保底 300：16px 正文约 19 字/行，仍可正常阅读；
+     比 320 少一点是为了让 390px 的手机（弹窗内宽 317）
+     刚好不产生滚动条。实测 320 时 boxOver=3，300 时 0。 */
+  min-width: 300px;
+}
+
+/* 屏幕够宽时把保底值提到 360：360 是主流手机的逻辑宽度，
+   16px 正文约 22 字/行，是阅读舒适的下限。
+   阈值取 400 而不是 360：390px 手机的弹窗内宽只有 317px，
+   此时用 360 反而多出 43px 的无谓滚动（实测 boxOver=43）。 */
+@media (min-width: 400px) {
+  .doc-zoom-flow > .doc-zoom-inner {
+    min-width: 360px;
+  }
+}
+
+/* 360~399 的窗口（弹窗内宽约 300~340）：保底 300 就能铺满，不必滚动 */
+@media (min-width: 360px) and (max-width: 399px) {
+  .doc-zoom-flow > .doc-zoom-inner {
+    min-width: 300px;
+  }
+}
+
+/* 容器本身比保底值还宽时（桌面端），不要多撑滚动条：
+   min() 在这里是正确的——百分比按父容器解析，两者取小。 */
+@media (min-width: 768px) {
+  .doc-zoom-flow > .doc-zoom-inner {
+    min-width: 0;
+    width: 100%;
+  }
+}
+
+.doc-zoom-flow > .doc-zoom-inner > .doc-frame-flow {
+  /* iframe 跟随内容层宽度，而不是反过来把内容层压缩 */
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: min(66vh, 760px);
+}
+
 /* ── 表格预览 ─────────────────────────────────────────────────────── */
 .doc-table-wrap {
   padding: 4px 0 16px;

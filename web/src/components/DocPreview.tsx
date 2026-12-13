@@ -483,7 +483,7 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
           )}
 
           {shown === 'docx' && (
-            <ZoomBox zoom={zoom}>
+            <ZoomBox zoom={zoom} flow>
               <iframe
                 key={`docx-${nonce}`}
                 className="doc-frame doc-frame-flow"
@@ -495,7 +495,7 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
           )}
 
           {shown === 'html' && (
-            <ZoomBox zoom={zoom}>
+            <ZoomBox zoom={zoom} flow>
               <iframe
                 key={`html-${nonce}-${allowScripts ? 'js' : 'static'}`}
                 className="doc-frame doc-frame-flow"
@@ -607,14 +607,19 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
 function ZoomBox({
   zoom,
   scroll,
+  flow,
   children,
 }: {
   zoom: number
   scroll?: boolean
+  /** flow：内容是一个会自适宽度的文档（iframe），窄屏下要保底宽度 + 横向滚动 */
+  flow?: boolean
   children: React.ReactNode
 }) {
   return (
-    <div className={`doc-zoom-box${scroll ? ' doc-zoom-scroll' : ''}`}>
+    <div
+      className={`doc-zoom-box${scroll ? ' doc-zoom-scroll' : ''}${flow ? ' doc-zoom-flow' : ''}`}
+    >
       <div className="doc-zoom-inner" style={{ zoom: `${zoom}%` }}>
         {children}
       </div>
