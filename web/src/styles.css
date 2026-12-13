@@ -3457,3 +3457,14 @@ body {
   margin-inline-end: 0;
   white-space: nowrap;
 }
+
+/* ── 预览弹窗标题栏给关闭按钮让位 ──────────────────────────────────
+   antd 的关闭按钮是 absolute 定位在 header 右上角（32×32），
+   而 header 自身 padding-right 为 0，于是标题内容会钻到按钮底下：
+   320px 实测「由 AI 指定」标签右端 285px，关闭按钮从 265px 开始，
+   两者重叠 20px，× 直接压在标签文字上。
+   给 header 右侧留出按钮宽度 + 间距（32 + 12）。 */
+.doc-title + *,
+.ant-modal-header:has(.doc-title) {
+  padding-right: 44px;
+}

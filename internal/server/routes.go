@@ -991,6 +991,57 @@ func (s *Server) staticHandler() http.Handler {
 	})
 }
 
+// setStaticCacheHeaders 给静态资源打缓存策略。
+//
+// 规则取决于文件名里有没有内容 hash：
+//
+//   - /assets/index-CMe-jFIX.js 这类带 hash 的：**可以永久缓存**。
+//     内容变了文件名就变，不存在「拿到旧版本」的可能。
+//   - index.html 与其它不带 hash 的（favicon 等）：**必须每次回源**。
+//     它是入口，里面写着当前该加载哪个 hash 的资源名；一旦被浏览器按
+//     启发式缓存住，就会一直引用已经删掉的旧 assets，表现为「部署了新版本
+//     但界面还是老样子」——这次就踩到了。用 no-cache（而非 no-store）
+//     是因为允许 304，省流量但保证正确性。
+func setStaticCacheHeaders(h http.Header, name string) {
+	if strings.HasPrefix(name, "assets/") && hasContentHash(name) {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+		return
+	}
+	h.Set("Cache-Control", "no-cache, must-revalidate")
+}
+
+// hasContentHash 判断文件名是否带 vite 风格的内容 hash（如 index-CMe-jFIX.js）。
+//
+// 坑：vite 的 hash 里**自己也可能含 "-"**（index-CMe-jFIX 的 hash 是 "CMe-jFIX"），
+// 所以不能取「最后一个 -」之后的部分（那样只剩 jFIX，4 位）。
+// 正确做法：从第一个 "-" 开始往后看，只要该段长度 >= 8 就认为带 hash。
+//
+// 判断必须偏保守——认不出就退回 no-cache（只损失一点缓存），
+// 绝不能把 index.html 误判成可缓存（那会让用户长期看到旧页面）。
+func hasContentHash(name string) bool {
+	base := name
+	if i := strings.LastIndexByte(base, '/'); i >= 0 {
+		base = base[i+1:]
+	}
+	dot := strings.IndexByte(base, '.')
+	if dot < 0 {
+		return false
+	}
+	stem := base[:dot]
+	i := strings.IndexByte(stem, '-')
+	if i < 0 || len(stem)-i-1 < 8 {
+		return false
+	}
+	for _, c := range stem[i+1:] {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func spaFS(fsys fs.FS) http.Handler {
 	fileServer := http.FileServer(http.FS(fsys))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -999,10 +1050,12 @@ func spaFS(fsys fs.FS) http.Handler {
 			p = "index.html"
 		}
 		if _, err := fs.Stat(fsys, p); err != nil {
-			// SPA 回退
+			// SPA 回退：任何未知路径都交给前端路由
+			p = "index.html"
 			r = r.Clone(r.Context())
 			r.URL.Path = "/"
 		}
+		setStaticCacheHeaders(w.Header(), p)
 		fileServer.ServeHTTP(w, r)
 	})
 }
@@ -1011,10 +1064,14 @@ func spaFileServer(dir string) http.Handler {
 	fileServer := http.FileServer(http.Dir(dir))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := filepath.Join(dir, filepath.Clean("/"+r.URL.Path))
-		if st, err := os.Stat(p); err != nil || st.IsDir() {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			setStaticCacheHeaders(w.Header(), "index.html")
 			http.ServeFile(w, r, filepath.Join(dir, "index.html"))
 			return
 		}
+		rel, _ := filepath.Rel(dir, p)
+		setStaticCacheHeaders(w.Header(), filepath.ToSlash(rel))
 		fileServer.ServeHTTP(w, r)
 	})
 }

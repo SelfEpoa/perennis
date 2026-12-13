@@ -1021,3 +1021,40 @@ application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
 
 **教训**：验证 UI 修复必须看**渲染结果**，不能只看盒模型尺寸。
 这次能一次修对，是因为把真实页面的截图逐张看过去——而不是只跑断言。
+
+## 「重启了但还是老样子」：index.html 没有缓存头
+
+用户反馈重启后界面没变。查下来服务确实在跑、产物也是新的，问题在浏览器缓存。
+
+**根因**：`index.html` 完全没有发 `Cache-Control`。没有显式缓存头时，浏览器会
+按**启发式规则**自行估算缓存时长（通常取 Last-Modified 距今的一定比例，几分钟到
+几小时不等）。而 `index.html` 正是入口——它里面写着当前该加载哪个 hash 的
+JS/CSS 文件名。被缓存住之后，浏览器一直拿旧 index 去引用**已经被删掉的旧 assets**，
+表现就是「部署了新版本，界面还是老的」。
+
+**修法**：按文件名区分策略。
+
+| 资源 | Cache-Control | 理由 |
+|---|---|---|
+| `assets/index-CMe-jFIX.js`（带 hash） | `public, max-age=31536000, immutable` | 内容变了文件名就变，不可能拿到旧版 |
+| `index.html`（不带 hash） | `no-cache, must-revalidate` | 入口文件，必须每次回源确认 |
+
+用 `no-cache` 而不是 `no-store`：允许 304，省流量但保证正确性。
+
+**一个实现细节的坑**：判断「有没有 hash」不能取最后一个 `-` 之后的部分——
+vite 的 hash 自己就可能含 `-`（`index-CMe-jFIX` 的 hash 是 `CMe-jFIX`），
+那样只剩 `jFIX` 四个字符，判定失败。正确做法是从第一个 `-` 起算整段长度。
+写测试时正是这条断言先红了一次，才发现的。
+
+**判断偏保守**：认不出 hash 就退回 `no-cache`，只损失一点缓存；
+绝不能把 `index.html` 误判成可缓存。`TestHasContentHashIsConservative`
+同时钉住了正例与五个反例。
+
+**顺带修的**：标题栏的 × 压在「由 AI 指定」标签上。antd 的关闭按钮是
+absolute 定位、header 的 `padding-right` 为 0，实测 320px 下标签右端 285px、
+按钮从 265px 开始，重叠 20px。给 header 留 44px 右侧空间后 `overlapWithClose`
+从 true 变 false。
+
+**教训**：静态资源不发显式缓存头，等于把「用户何时能看到新版本」交给浏览器的
+启发式猜测。这类问题在开发时几乎发现不了（开发者一直在刷缓存），
+却会在每次部署后稳定命中用户。
