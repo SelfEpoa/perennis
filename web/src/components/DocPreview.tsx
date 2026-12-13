@@ -28,6 +28,7 @@ import {
   parseDelimited,
   stripBOM,
 } from './PreviewBody'
+import { useElementSize } from '../useSize'
 
 // 文档预览。
 //
@@ -246,6 +247,15 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
   const [nonce, setNonce] = useState(0)
   // HTML 预览默认放行脚本（交互网页的意义就在这里）；用户可随时关掉。
   const [allowScripts, setAllowScripts] = useState(true)
+  // 实测预览区宽度：iframe 的保底宽度必须由 JS 算好再写成具体 px。
+  //
+  // 为什么不能用纯 CSS：Safari（尤其 iOS WKWebView）在计算 iframe 的
+  // 内部布局视口时不认父级的 min-width——CSS 把 iframe 元素视觉上撑到
+  // 360px 了，但它内部的 viewport 仍是压缩后的父宽（实测 198px），
+  // 文档按 198px 排版完再被横向拉宽，看起来就是「内容挤成一条竖线、
+  // 右边全空」。Chrome 上无此问题，所以桌面端怎么模拟都正常。
+  // 用 JS 测出可用宽度、取 max(保底, 容器宽) 再写死给 iframe，跨引擎一致。
+  const { ref: bodyRef, size: bodySize } = useElementSize<HTMLDivElement>({ w: 0, h: 0 })
 
   useEffect(() => {
     if (!open) return
@@ -473,7 +483,7 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
           />
         )}
 
-        <div className="doc-preview-body">
+        <div className="doc-preview-body" ref={bodyRef}>
           {shown === 'pdf' && (
             <iframe
               key={`pdf-${nonce}`}
@@ -484,7 +494,7 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
           )}
 
           {shown === 'docx' && (
-            <ZoomBox zoom={zoom} flow>
+            <ZoomBox zoom={zoom} flow flowWidth={bodySize.w}>
               <iframe
                 key={`docx-${nonce}`}
                 className="doc-frame doc-frame-flow"
@@ -496,7 +506,7 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
           )}
 
           {shown === 'html' && (
-            <ZoomBox zoom={zoom} flow>
+            <ZoomBox zoom={zoom} flow flowWidth={bodySize.w}>
               <iframe
                 key={`html-${nonce}-${allowScripts ? 'js' : 'static'}`}
                 className="doc-frame doc-frame-flow"
@@ -605,23 +615,50 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
  *   - `zoom` 会真正参与布局计算（CSS Zoom 已进标准，Chrome/Safari/Firefox 均支持），
  *     放大后容器会变宽，由外层 `overflow:auto` 提供滚动条。
  */
+/** 网页/文档预览的保底宽度（CSS 像素）。 */
+const FLOW_MIN_WIDTH = 360
+
 function ZoomBox({
   zoom,
   scroll,
   flow,
+  flowWidth,
   children,
 }: {
   zoom: number
   scroll?: boolean
   /** flow：内容是一个会自适宽度的文档（iframe），窄屏下要保底宽度 + 横向滚动 */
   flow?: boolean
+  /** flow 模式下由外部实测出的容器宽度；iframe 会按它取保底宽度 */
+  flowWidth?: number
   children: React.ReactNode
 }) {
   return (
     <div
       className={`doc-zoom-box${scroll ? ' doc-zoom-scroll' : ''}${flow ? ' doc-zoom-flow' : ''}`}
     >
-      <div className="doc-zoom-inner" style={{ zoom: `${zoom}%` }}>
+      <div
+        className="doc-zoom-inner"
+        style={
+          flow
+            ? {
+                // flow（iframe 文档）：**不用 CSS zoom**，改成直接给 iframe 一个
+                // 算好的像素宽度。理由见下方 width 的注释——把 zoom 作用在
+                // iframe 祖先链上是跨引擎行为不一致的写法，Safari / WKWebView
+                // 上尤其容易把内部视口算错，表现为内容被压成一条窄条。
+                // 这里让「缩放」只作用于宽度：width = 容器宽 × zoom（不低于保底）。
+                ...(flowWidth
+                  ? ({
+                      '--doc-flow-w': `${Math.max(
+                        FLOW_MIN_WIDTH,
+                        Math.round((flowWidth * zoom) / 100),
+                      )}px`,
+                    } as React.CSSProperties)
+                  : {}),
+              }
+            : { zoom: `${zoom}%` }
+        }
+      >
         {children}
       </div>
     </div>

@@ -3143,12 +3143,18 @@ body {
  * 360px 的依据：主流手机逻辑宽度 360~430，16px 正文约 22 字/行。
  * 更窄的设备横向滚动，这是移动端看桌面网页的标准处理。
  */
+/* iframe 的宽度由 JS 实测后写进 --doc-flow-w（见 ZoomBox），
+   这里只做兜底：变量缺失时仍保底 360px。
+   必须写成 width（而不是只写 min-width）——Safari 计算 iframe 的
+   内部视口时只看 width，min-width 只在视觉上拉伸元素，
+   内部排版仍按压缩后的父宽进行（这就是真机上「内容挤成竖线」的成因）。 */
 .doc-zoom-flow > .doc-zoom-inner > .doc-frame-flow {
-  width: 100%;
-  /* 唯一需要保证的一行 */
-  min-width: 360px;
+  width: var(--doc-flow-w, 360px);
+  min-width: var(--doc-flow-w, 360px);
   height: 100%;
   min-height: min(66vh, 760px);
+  display: block;
+  border: none;
 }
 
 /* 内容比容器宽时在容器内滚动，且让滚动条在深色背景上可见 */
@@ -3158,11 +3164,12 @@ body {
   scrollbar-width: thin;
 }
 .doc-zoom-flow > .doc-zoom-inner {
-  /* 不再用 flex:1（那会让内容跟着容器缩）；
-     交给 auto，宽度由 iframe 的 min-width 撑开 */
+  /* 内容宽度由 iframe 自己决定（--doc-flow-w），
+     这里只负责「不要压缩它」并把溢出交给外层滚动。
+     不能用 flex:1 —— 那会让 iframe 跟着容器一起缩。 */
   flex: 0 0 auto;
-  width: 100%;
-  min-width: 0;
+  width: max-content;
+  min-width: 100%;
 }
 
 /* ── 表格预览 ─────────────────────────────────────────────────────── */
