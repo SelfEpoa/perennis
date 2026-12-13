@@ -2993,6 +2993,17 @@ body {
   flex: 1;
 }
 
+/* 「允许脚本」开关：跟在缩放控件左边的轻量内联控件 */
+.doc-script-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  user-select: none;
+}
+
 .doc-preview-body {
   position: relative;
   flex: 1;

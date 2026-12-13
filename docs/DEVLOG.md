@@ -793,3 +793,92 @@ gzip 数都是 `gzip -c` 实测，不是估的。
 另外这节还留着「版本控制：未 `git init`」——仓库早就 init 并提交了 7 次，
 一并改掉。**文档里这类「项目当前状态」的陈述最容易腐烂**：
 它写的时候是对的，之后没人回头改，读者看到就会以为是现状。
+
+## HTML 预览点不动：「安全」写成 sandbox="" 的代价
+
+用户报：分享一个网页（抽象笑话机），预览里按钮点不动、计数停在「第 0 个，共 0 个」。
+
+**根因**：`sandbox=""`。空值的沙箱**关闭一切**——脚本、表单、弹窗、甚至
+同源访问。于是那份 HTML 里 `<script>` 一行都没跑：`total` 没被填成 15、
+`joke` 还是占位文案「按一下。」、`onclick` 不会触发。页面看起来"渲染出来了"，
+实际是个死图。
+
+这是当初为了防 XSS 做的过度收紧。正确的做法不是"要么全禁要么全放"：
+
+| sandbox 取值 | 脚本 | 读到本站 cookie/DOM | 结论 |
+|---|---|---|---|
+| `""` | 禁 | 禁 | 太严，交互页全废 |
+| `allow-scripts allow-same-origin` | 开 | **能** | **等于没沙箱**——同源文档可以 `frameElement` 摘掉自己的 sandbox |
+| `allow-scripts`（本项目） | 开 | 禁（不透明源） | 正确 |
+
+关键认知：**`allow-scripts` 与 `allow-same-origin` 同时给会互相抵消**。
+前者让脚本能跑，后者让脚本有权限改回 `frameElement.sandbox`。只给 `allow-scripts`
+时文档处于**不透明源**（opaque origin，`location.origin === 'null'`），
+脚本能跑但 `document.cookie` 为空、父页面 DOM 拿不到。
+
+**A/B 对照实测**（同一份攻击载荷：改父页面标题 + 写父页面 localStorage）：
+
+```
+无 sandbox            title改掉=true   localStorage被写=true
+sandbox=allow-scripts title改掉=false  localStorage被写=false
+```
+
+对照组能攻破、实验组两处全拦住，说明沙箱真的生效，不是"看起来生效"。
+
+**顺带一个必须修的坑**：不透明源里 `localStorage` 一碰就抛 `SecurityError`。
+大量正常页面第一行就是 `localStorage.getItem('theme')`，于是整段脚本在那一行崩掉——
+**表现和被禁脚本一模一样**（按钮不动、数字全 0），很容易误判成沙箱没放开。
+所以注入了内存版 Storage 垫片（`injectStorageShim`），API 形状一致、只是不落盘。
+实测同一页面：
+
+```
+无垫片 → 停在「未初始化」（脚本崩在 localStorage）
+有垫片 → 「初始化完成 theme=dark」
+```
+
+垫片必须在页面脚本**之前**执行，所以是拼在 `<head>` 开头的独立 `<script>`，
+不能用 React 层的东西（那时已经晚了一步）。
+
+**同时放开的还有**：`allow-forms`（表单提交）、`allow-popups`（`target=_blank`）、
+`allow-modals`（`alert/confirm`）、`allow-downloads`。这些都是真实交互页会用到的。
+仍然**不给** `allow-top-navigation`——那个能让页面把整个主站导航走。
+
+**给了开关**：工具栏加了「允许脚本」，默认开、可随时关。关掉时回到原来的
+纯静态渲染（`sandbox=""`）。给用户一个"我信不过这个页面"的出口，
+比只留一个默认值更好。
+
+**回归证据**（1440×1000，DPR 2，同一会话 `d3f16f7c`）：
+- 打开：`第 1 个，共 15 个`，笑话已渲染，`sandbox="allow-scripts allow-forms ..."`
+- 真实鼠标点击 3 次（`Input.dispatchMouseEvent`，不是 JS `.click()`）：
+  `第 3 个`，笑话从「熬夜研究」变成「地铁 clone」，按钮 hover 背景变化正常
+- 关掉开关：`第 0 个，共 0 个` + 「按一下。」+ `sandbox=""` —— 精确复现了用户报的现象，
+  反向证明根因就是这个属性
+
+## 分享网页的 MIME 是 application/octet-stream
+
+修完上面的点击问题，截图里卡片仍显示 `application/octet-stream`。查下去是两个
+独立的扩展名→MIME 映射表（后端的 `server.guessMime` 和 agent 的 `guessMediaMime`）
+都只覆盖了图片/音视频/PDF/少量文本，`.html` / `.htm` / `.css` / `.js` / `.xml` /
+`.docx` / `.xlsx` / `.pptx` 全部落到兜底的 `application/octet-stream`。
+
+后果：卡片上把这个网页显示成一个"二进制包"，用户不知道能不能点开；
+前端也只能靠模型给的 `preview` 参数兜底，模型没给就退化成下载。
+
+**修法**：两张表都补齐文本与 Office 类型。`guessMediaMime` 的注释里本来就写着
+"复用模态工具的映射表"，实际上早就分叉了——这类"同一个概念两个实现"是漏改高发区。
+
+**顺带发现的真漏洞**：`inlineSafe` 用的是
+`strings.HasPrefix(mime, "image/")`，于是 **`image/svg+xml` 也被判成可以内联**。
+SVG 是 XML 文档，能内嵌 `<script>` 和 `onload`——同源 inline 渲染一个上传的 SVG，
+等于给攻击者一个存储型 XSS。改成**枚举白名单**并显式排除 SVG。
+
+**历史数据**：库里已存的分享 `shares_json.mime` 还是旧值，
+按 URL/标题扩展名逐条纠正（4 条，含那条 html）。
+
+**回归**：`TestGuessMimeKnowsTextFormats`、`TestInlineSafeRejectsScriptableTypes`
+（后者同时断言 `image/svg+xml`、`text/html`、`text/javascript` 必须走下载）、
+`TestGuessMediaMimeCoversDocsAndWeb`。
+
+**教训**：安全相关的默认值，写成"默认拒绝 + 枚举白名单"才不容易出事。
+`HasPrefix("image/")` 这种写法看着方便，但把将来新增的每一种可执行图片格式
+都默认为安全——SVG 就是第一个踩中的。

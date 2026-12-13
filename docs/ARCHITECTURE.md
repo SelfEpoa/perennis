@@ -373,7 +373,33 @@ Anthropic 有三个旋钮（思考模式 / 思考深度 / 思考预算）。
 | csv / tsv / 分隔文本 | 自写 RFC4180 解析 | 表格（自动识别 `,` `\t` `;` `\|`） |
 | docx | mammoth（动态 import） | sandbox iframe |
 | json / 代码 / markdown / 文本 | 各自渲染器 | 格式化 / 行号 / GFM |
-| html | — | **空源** sandbox iframe（不给 same-origin/scripts） |
+| html | — | sandbox iframe（见下） |
+
+### 4.11.1 网页预览的沙箱策略
+
+网页预览必须**能交互**——分享一个笑话机、一个小游戏、一个带筛选的报表，
+按钮点不动就等于没预览。但也不能给完整权限：那是一段陌生人写的代码，
+跑在本站源下。
+
+| sandbox 取值 | 脚本 | 读到本站 cookie/DOM | 结论 |
+|---|---|---|---|
+| `""` | 禁 | 禁 | 太严，交互页全废（曾用这个） |
+| `allow-scripts allow-same-origin` | 开 | **能** | **等于没沙箱**：同源文档可 `frameElement` 摘掉自己的 sandbox |
+| `allow-scripts`（现行） | 开 | 禁（不透明源） | 正确 |
+
+**`allow-scripts` 与 `allow-same-origin` 同时给会互相抵消**。只给前者时文档处于
+不透明源（`location.origin === 'null'`），脚本能跑但拿不到主站任何东西。
+另加 `allow-forms`（表单）/ `allow-popups`（`target=_blank`）/ `allow-modals`
+（`alert`）/ `allow-downloads`，但**不给** `allow-top-navigation`（那能把主站导航走）。
+
+**存储垫片是必需的，不是可选项**。不透明源里 `localStorage` 一碰就抛
+`SecurityError`，而大量正常页面第一行就是 `localStorage.getItem('theme')`——
+整段脚本崩在那一行，**表现与被禁脚本完全一样**（按钮不动、计数全 0），
+很容易误判成「沙箱没放开」。`injectStorageShim` 注入内存版 Storage
+（API 形状一致、不落盘），拼在 `<head>` 开头以保证先于页面脚本执行。
+
+用户可在工具栏关掉「允许脚本」回到纯静态渲染（`sandbox=""`）。
+A/B 对照与实测数据见 DEVLOG「HTML 预览点不动」。
 
 **缩放只作用于内容层**：容器固定 100% 宽，用 CSS `zoom`（参与布局，
 放大后由外层 `overflow:auto` 出滚动条）。早期给 iframe 设 `width:150%`，
@@ -546,8 +572,8 @@ React 卸载整棵树 → 黑屏。修法：API 层所有列表强制返回 `[]`
 
 ## 8. 测试
 
-146 个测试函数（agent 44 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
-config 10 / store 9 / server 1），分层：
+149 个测试函数（agent 45 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
+config 10 / store 9 / server 3），分层：
 
 | 层 | 位置 | 说明 |
 |---|---|---|

@@ -186,3 +186,31 @@ func TestSharePreviewFormatListMatchesFrontend(t *testing.T) {
 		}
 	}
 }
+
+// 分享网页时 MIME 曾是 application/octet-stream：卡片上显示成一个「二进制包」，
+// 前端只能靠模型给的 preview 兜底。扩展名→MIME 的映射必须覆盖文本与 Office 类型。
+func TestGuessMediaMimeCoversDocsAndWeb(t *testing.T) {
+	cases := map[string]string{
+		"page.html": "text/html",
+		"page.htm":  "text/html",
+		"style.css": "text/css",
+		"app.js":    "text/javascript",
+		"data.xml":  "application/xml",
+		"logo.svg":  "image/svg+xml",
+		"doc.docx":  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		"book.xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		"deck.pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+		"a.txt":     "text/plain",
+		"a.csv":     "text/csv",
+		"a.png":     "image/png",
+		"a.mp3":     "audio/mpeg",
+		"a.mp4":     "video/mp4",
+		"a.pdf":     "application/pdf",
+		"weird.bin": "application/octet-stream",
+	}
+	for name, want := range cases {
+		if got := guessMediaMime(name); got != want {
+			t.Errorf("guessMediaMime(%q) = %q，期望 %q", name, got, want)
+		}
+	}
+}

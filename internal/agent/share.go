@@ -287,8 +287,32 @@ func guessMediaMime(name string) string {
 		return "application/json"
 	case ".csv":
 		return "text/csv"
+	case ".tsv":
+		return "text/tab-separated-values"
 	case ".zip":
 		return "application/zip"
+	// 网页与文本类。之前这些全落到 application/octet-stream，
+	// 卡片上就显示成一个「二进制包」，前端也只能靠模型给的 preview 兜底。
+	case ".html", ".htm":
+		return "text/html"
+	case ".css":
+		return "text/css"
+	case ".js", ".mjs":
+		return "text/javascript"
+	case ".xml":
+		return "application/xml"
+	case ".svg":
+		return "image/svg+xml"
+	case ".docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".doc":
+		return "application/msword"
+	case ".xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	case ".xls":
+		return "application/vnd.ms-excel"
+	case ".pptx":
+		return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 	}
 	return "application/octet-stream"
 }

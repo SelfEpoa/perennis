@@ -314,8 +314,8 @@ go test ./internal/e2e/       # HTTP → agent → 记忆 → 状态的完整链
 端到端测试用假 LLM 跑真实的 store / memory / mind / agent / server，
 所以不需要任何 API Key 也能验证整条链路。
 
-全量 **146 个测试函数**（agent 44 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
-config 10 / store 9 / server 1），`go vet` 与 `gofmt` 均无告警。
+全量 **149 个测试函数**（agent 45 / llm 23 / shell 19 / memory 17 / e2e 12 / mind 11 /
+config 10 / store 9 / server 3），`go vet` 与 `gofmt` 均无告警。
 
 ---
 

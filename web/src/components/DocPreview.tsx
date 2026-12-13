@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Modal, Spin, Button, Space, Alert, Segmented, Tooltip, Tag } from 'antd'
+import { Modal, Spin, Button, Space, Alert, Segmented, Tooltip, Tag, Switch } from 'antd'
 import {
   FilePdfOutlined,
   FileWordOutlined,
@@ -218,6 +218,8 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
   const [delim, setDelim] = useState<Delimiter | null>(null)
   const [zoom, setZoom] = useState(100)
   const [nonce, setNonce] = useState(0)
+  // HTML 预览默认放行脚本（交互网页的意义就在这里）；用户可随时关掉。
+  const [allowScripts, setAllowScripts] = useState(true)
 
   useEffect(() => {
     if (!open) return
@@ -227,6 +229,7 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
     setRows(null)
     setDelim(null)
     setZoom(100)
+    setAllowScripts(true)
     setNonce((n) => n + 1)
 
     const initial = explicit ?? guessed
@@ -387,6 +390,20 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
             </span>
           )}
           <span className="doc-preview-spacer" />
+          {shown === 'html' && (
+            <Tooltip
+              title={
+                allowScripts
+                  ? '网页在隔离沙箱内运行：脚本与点击都可用，但它读不到本站的 cookie / localStorage / 页面 DOM'
+                  : '已关闭脚本：只剩静态渲染，按钮和动态内容不会生效'
+              }
+            >
+              <span className="doc-script-toggle">
+                <Switch size="small" checked={allowScripts} onChange={setAllowScripts} />
+                <span>允许脚本</span>
+              </span>
+            </Tooltip>
+          )}
           {canZoom && (
             <Segmented
               size="small"
@@ -454,12 +471,26 @@ export default function DocPreview({ open, url, title, mime, preview, onClose }:
           {shown === 'html' && (
             <ZoomBox zoom={zoom}>
               <iframe
-                key={`html-${nonce}`}
+                key={`html-${nonce}-${allowScripts ? 'js' : 'static'}`}
                 className="doc-frame doc-frame-flow"
-                // 不给 allow-same-origin / allow-scripts：用户分享的 HTML 再怎么写，
-                // 也只能在这个空源 iframe 里渲染，碰不到主站面的 cookie 与 DOM。
-                sandbox=""
-                srcDoc={srcDoc}
+                // 交互网页必须在沙箱里放行脚本，否则分享来的 HTML 只是个死图：
+                // onclick 不响应、初始数据不填充、连「共 N 个」都是 0。
+                //
+                // 但**绝不同时给 allow-same-origin**：那两者共存等于没沙箱——
+                // 同源文档能从内部访问 frameElement 并把自己的 sandbox 属性摘掉，
+                // 拿回完整同源权限（读本站 DOM / cookie / localStorage）。
+                // 只给 allow-scripts 时文档处于**不透明源**（opaque origin）：
+                // 脚本能跑，但 document.cookie 为空、localStorage 抛错、
+                // 拿不到父页面任何东西。
+                //
+                // allow-forms / allow-popups / allow-modals 是为了让真实的交互页
+                // 能用：表单提交、target=_blank 链接、alert/confirm。
+                sandbox={
+                  allowScripts
+                    ? 'allow-scripts allow-forms allow-popups allow-modals allow-downloads'
+                    : ''
+                }
+                srcDoc={allowScripts ? injectStorageShim(srcDoc) : srcDoc}
                 title={filename}
               />
             </ZoomBox>
@@ -580,6 +611,73 @@ const KIND_LABEL: Record<DocKind, string> = {
   video: '视频',
   unknown: '文件',
 }
+
+/**
+ * 给沙箱里的网页装一个存储垫片。
+ *
+ * 沙箱不给 `allow-same-origin` 时，文档处于**不透明源**（opaque origin），
+ * 此时 `window.localStorage` 一碰就抛 `SecurityError`：
+ * 只要页面写过 `localStorage.getItem('x')`（哪怕是主题切换），
+ * 整段脚本就在那一行崩掉，后面的初始化全不执行——
+ * 表现就是「页面能看、但点不动、数字全 0」，和被禁脚本一模一样。
+ *
+ * 所以注入一个内存版 Storage：API 形状一致（getItem/setItem/removeItem/
+ * clear/key/length + 属性式读写 + storage 事件），只是不落盘。
+ * 刷新后状态丢失——对一个**预览**来说这是正确且唯一安全的语义：
+ * 真正持久化就意味着与本站同源。
+ *
+ * 垫片必须在页面脚本**之前**跑，所以插在 `<head>` 开头；
+ * 用 `Object.defineProperty` 覆写是因为直接赋值在某些浏览器里会被忽略。
+ */
+function injectStorageShim(doc: string) {
+  // 已经有 <head> 的就在它后面插，没有就补一个 head。
+  const anchor = /<head[^>]*>/i.exec(doc)
+  const injectAt = anchor ? anchor.index + anchor[0].length : 0
+  const head = anchor ? '' : '<head>'
+  const closeHead = anchor ? '' : '</head>'
+  return (
+    doc.slice(0, injectAt) +
+    head +
+    STORAGE_SHIM +
+    closeHead +
+    doc.slice(injectAt)
+  )
+}
+
+// 内存版 Storage。写成独立的 <script> 字符串，因为它必须在目标页面的
+// 脚本之前执行，不能用 React 层的东西（那里已经晚了一步）。
+const STORAGE_SHIM = `<script>(function(){
+  function makeStore(){
+    var m = Object.create(null);
+    var api = {
+      getItem: function(k){ k = String(k); return k in m ? m[k] : null; },
+      setItem: function(k, v){ m[String(k)] = String(v); },
+      removeItem: function(k){ delete m[String(k)]; },
+      clear: function(){ m = Object.create(null); },
+      key: function(i){ return Object.keys(m)[i] || null; }
+    };
+    Object.defineProperty(api, 'length', { get: function(){ return Object.keys(m).length; } });
+    return api;
+  }
+  function install(name){
+    var store = makeStore();
+    try {
+      Object.defineProperty(window, name, { configurable: true, get: function(){ return store; } });
+    } catch(e){
+      try { window[name] = store; } catch(e2){}
+    }
+  }
+  install('localStorage');
+  install('sessionStorage');
+  // document.cookie 在不透明源里本来就读写不了，给一个不抛错的空实现。
+  try {
+    Object.defineProperty(document, 'cookie', {
+      configurable: true,
+      get: function(){ return ''; },
+      set: function(){}
+    });
+  } catch(e){}
+})();</script>`;
 
 /** 把 mammoth 产出的片段包成一份可读的深色文档。 */
 function wrapHTML(body: string) {

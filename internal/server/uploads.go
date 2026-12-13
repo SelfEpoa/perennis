@@ -137,12 +137,18 @@ func (s *Server) serveUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 // inlineSafe 判断某 MIME 能否直接内联渲染。
+//
+// 默认拒绝，只枚举白名单——并将其中的 **image/svg+xml 单独排除**：
+// SVG 是 XML 文档，能内嵌 <script> 与事件属性，同源 inline 渲染它
+// 与直接渲染 HTML 同样危险（存储型 XSS）。早期的
+// `strings.HasPrefix(mime, "image/")` 会把它一起放过，是个真漏洞。
 func inlineSafe(mime string) bool {
-	switch {
-	case strings.HasPrefix(mime, "image/"), strings.HasPrefix(mime, "audio/"),
-		strings.HasPrefix(mime, "video/"), strings.HasPrefix(mime, "text/plain"):
-		return true
-	case mime == "application/pdf":
+	switch mime {
+	case "application/pdf",
+		"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif",
+		"audio/mpeg", "audio/mp4", "audio/wav", "audio/ogg", "audio/flac",
+		"video/mp4", "video/webm", "video/quicktime",
+		"text/plain":
 		return true
 	}
 	return false
@@ -214,6 +220,30 @@ func guessMime(name string) string {
 		return "text/plain"
 	case ".json":
 		return "application/json"
+	// HTML / 代码类：不参与 inlineSafe，永远以 attachment 下发（见下面
+	// inlineSafe 的注释：同源下渲 HTML 等于存储型 XSS）。
+	// 但 MIME 必须说对：卡片上显示 application/octet-stream 会让用户
+	// （和前端嗅探）都以为这是个二进制包。
+	case ".html", ".htm":
+		return "text/html"
+	case ".css":
+		return "text/css"
+	case ".js", ".mjs":
+		return "text/javascript"
+	case ".csv":
+		return "text/csv"
+	case ".tsv":
+		return "text/tab-separated-values"
+	case ".xml":
+		return "application/xml"
+	case ".svg":
+		return "image/svg+xml"
+	case ".docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	case ".zip":
+		return "application/zip"
 	}
 	return "application/octet-stream"
 }
