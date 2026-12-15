@@ -110,8 +110,11 @@ export const api = {
     if (params.offset) q.set('offset', String(params.offset))
     return req<{ items: Memory[]; total: number }>(`/api/memories?${q}`)
   },
-  searchMemories: (q: string, k = 12) =>
-    req<Memory[]>(`/api/memories/search?q=${encodeURIComponent(q)}&k=${k}`),
+  searchMemories: (q: string, k = 12, kind?: string) => {
+    const params = new URLSearchParams({ q, k: String(k) })
+    if (kind) params.set('kind', kind)
+    return req<Memory[]>(`/api/memories/search?${params}`)
+  },
   createMemory: (body: { kind: string; content: string; importance?: number; pinned?: boolean }) =>
     req<Memory>('/api/memories', { method: 'POST', body: JSON.stringify(body) }),
   updateMemory: (id: string, body: Record<string, unknown>) =>

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -78,9 +79,10 @@ type Engine struct {
 	embedder llm.Embedder
 	cfg      Config
 
-	mu  sync.RWMutex
-	vec map[string][]float32 // 内存向量索引（同时持久化到 sqlite）
-	ent map[string][]string  // entity -> memory ids
+	mu              sync.RWMutex
+	vec             map[string][]float32 // 内存向量索引（同时持久化到 sqlite）
+	ent             map[string][]string  // entity -> memory ids
+	indexedEntities map[string][]string  // memory id -> 已加入索引的实体名
 	// usingHashEmbedder 标记当前是否在退化模式（无真实向量接口）。
 	usingHashEmbedder bool
 }
@@ -117,6 +119,7 @@ func NewEngine(db *store.DB, embedder llm.Embedder, cfg Config) (*Engine, error)
 		usingHashEmbedder: usingHash,
 		vec:               map[string][]float32{},
 		ent:               map[string][]string{},
+		indexedEntities:   map[string][]string{},
 	}
 	if err := e.reload(); err != nil {
 		return nil, err
@@ -142,20 +145,38 @@ func (e *Engine) reload() error {
 		if err := rows.Scan(&id, &content, &summary, &entities, &emb); err != nil {
 			return err
 		}
-		e.bm25.Upsert(id, content+" "+summary)
-		if v := store.DecodeVector(emb); len(v) > 0 {
-			e.vec[id] = v
-		}
-		if entities != "" {
-			var list []string
-			if json.Unmarshal([]byte(entities), &list) == nil {
-				for _, name := range list {
-					e.ent[strings.ToLower(name)] = append(e.ent[strings.ToLower(name)], id)
-				}
-			}
-		}
+		var names []string
+		_ = json.Unmarshal([]byte(entities), &names)
+		e.indexLocked(&Memory{ID: id, Content: content, Summary: summary, Entities: names}, store.DecodeVector(emb))
 	}
 	return rows.Err()
+}
+
+// 三个索引只包含活跃记忆。调用方持有 e.mu，并已完成数据库写入。
+func (e *Engine) unindexLocked(id string) {
+	e.bm25.Remove(id)
+	delete(e.vec, id)
+	for _, name := range e.indexedEntities[id] {
+		ids := slices.DeleteFunc(e.ent[name], func(v string) bool { return v == id })
+		if len(ids) == 0 {
+			delete(e.ent, name)
+		} else {
+			e.ent[name] = ids
+		}
+	}
+	delete(e.indexedEntities, id)
+}
+
+func (e *Engine) indexLocked(m *Memory, vec []float32) {
+	e.bm25.Upsert(m.ID, m.Content+" "+m.Summary)
+	if len(vec) > 0 {
+		e.vec[m.ID] = vec
+	}
+	for _, name := range dedupe(m.Entities) {
+		key := strings.ToLower(name)
+		e.ent[key] = append(e.ent[key], m.ID)
+		e.indexedEntities[m.ID] = append(e.indexedEntities[m.ID], key)
+	}
 }
 
 // Remember 写入一条记忆并建立图链接。
@@ -170,6 +191,10 @@ type RememberInput struct {
 	SessionID  string
 	Entities   []string
 	Pinned     bool
+	// JSON 备份可含归档记录。导入时保留标识，重试时跳过已恢复的记录。
+	archived  bool
+	backupID  string
+	createdAt int64
 }
 
 func (e *Engine) Remember(ctx context.Context, in RememberInput) (*Memory, error) {
@@ -196,48 +221,69 @@ func (e *Engine) Remember(ctx context.Context, in RememberInput) (*Memory, error
 	}
 	entities = dedupe(entities)
 
-	// 近似去重：与最相似记忆余弦 > 0.94 则合并（"复述"而非新增）。
-	if m, sim := e.findNearDuplicate(ctx, content); m != nil && sim > 0.94 {
-		return e.reinforce(ctx, m, content)
+	// 恢复备份按原始 id 去重，避免把用途不同但内容相似的两条记忆合并。
+	id := in.backupID
+	if id != "" {
+		existing, err := e.Get(ctx, id)
+		if err != nil || existing != nil {
+			return nil, err
+		}
+	}
+	// 在锁外生成一次向量，查重和写入共用。查重到落库期间不能并发归档同一条记忆。
+	var vec []float32
+	if !in.archived {
+		vec = e.embedOne(ctx, content)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if id == "" {
+		if match := e.nearDuplicateLocked(vec); match != "" {
+			m, err := e.Get(ctx, match)
+			if err != nil {
+				return nil, err
+			}
+			if m != nil && !m.Archived {
+				return e.reinforce(ctx, m, content)
+			}
+		}
+		id = uuid.NewString()
 	}
 
-	id := uuid.NewString()
 	now := store.Now()
 	m := &Memory{
 		ID: id, Kind: in.Kind, Content: content, Summary: in.Summary,
 		Importance: in.Importance, Emotional: in.Emotional,
-		Pinned: in.Pinned, Source: in.Source, SessionID: in.SessionID,
+		Pinned: in.Pinned, Archived: in.archived, Source: in.Source, SessionID: in.SessionID,
 		Subject: in.Subject, Entities: entities,
 		CreatedAt: now, UpdatedAt: now, LastAccess: now,
 	}
+	if in.createdAt > 0 {
+		m.CreatedAt = in.createdAt
+	}
 
-	vec := e.embedOne(ctx, content)
 	m.vec = vec
 	entJSON, _ := json.Marshal(entities)
 
-	_, err := e.db.SQL().ExecContext(ctx, `
+	result, err := e.db.SQL().ExecContext(ctx, `
 		INSERT INTO memories(id, kind, content, summary, importance, emotional, access_count,
 			pinned, archived, source, session_id, subject, entities, embedding,
 			created_at, updated_at, last_access)
-		VALUES(?,?,?,?,?,?,0,?,0,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
 		m.ID, string(m.Kind), m.Content, m.Summary, m.Importance, m.Emotional,
-		boolInt(m.Pinned), m.Source, m.SessionID, m.Subject, string(entJSON),
+		boolInt(m.Pinned), boolInt(m.Archived), m.Source, m.SessionID, m.Subject, string(entJSON),
 		store.EncodeVector(vec), m.CreatedAt, m.UpdatedAt, m.LastAccess)
 	if err != nil {
 		return nil, err
 	}
-
-	e.mu.Lock()
-	e.bm25.Upsert(m.ID, m.Content+" "+m.Summary)
-	if len(vec) > 0 {
-		e.vec[m.ID] = vec
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		// 生成向量期间，另一条导入请求可能已恢复同一 id。
+		return nil, err
 	}
-	for _, name := range entities {
-		k := strings.ToLower(name)
-		e.ent[k] = append(e.ent[k], m.ID)
-	}
-	e.mu.Unlock()
 
+	if m.Archived {
+		return m, nil
+	}
+	e.indexLocked(m, vec)
 	e.upsertEntities(ctx, entities)
 	go e.linkRelated(context.Background(), m)
 	return m, nil
@@ -260,35 +306,23 @@ func (e *Engine) reinforce(ctx context.Context, m *Memory, addition string) (*Me
 	m.LastAccess = now
 	m.UpdatedAt = now
 	m.Content = newContent
-	e.mu.Lock()
 	e.bm25.Upsert(m.ID, newContent+" "+m.Summary)
-	e.mu.Unlock()
 	return m, nil
 }
 
-func (e *Engine) findNearDuplicate(ctx context.Context, content string) (*Memory, float64) {
-	vec := e.embedOne(ctx, content)
+func (e *Engine) nearDuplicateLocked(vec []float32) string {
 	if len(vec) == 0 {
-		return nil, 0
+		return ""
 	}
-	e.mu.RLock()
 	var bestID string
-	var best float64
+	best := 0.94
 	for id, v := range e.vec {
 		s := store.Cosine(vec, v)
 		if s > best {
 			best, bestID = s, id
 		}
 	}
-	e.mu.RUnlock()
-	if bestID == "" {
-		return nil, 0
-	}
-	m, err := e.Get(ctx, bestID)
-	if err != nil || m == nil {
-		return nil, 0
-	}
-	return m, best
+	return bestID
 }
 
 func (e *Engine) embedOne(ctx context.Context, text string) []float32 {
@@ -586,6 +620,8 @@ type Query struct {
 	Kinds []Kind
 	// Touch 控制是否累加 access_count（内部评估用 false，真正注入上下文用 true）。
 	Touch bool
+	// RequireMatch 用于显式检索。无匹配时不以最近的记忆补位。
+	RequireMatch bool
 	// EnsureKinds 命中的类型会获得额外权重。
 	BoostKinds []Kind
 }
@@ -597,6 +633,9 @@ func (e *Engine) Retrieve(ctx context.Context, q Query) ([]*Memory, error) {
 	}
 	text := strings.TrimSpace(q.Text)
 	if text == "" {
+		if q.RequireMatch {
+			return nil, nil
+		}
 		return e.Recent(ctx, q.K)
 	}
 
@@ -650,7 +689,10 @@ func (e *Engine) Retrieve(ctx context.Context, q Query) ([]*Memory, error) {
 	// 比 RRF 保留更多信息。
 	fused := scoreFusion(text, [][]Scored{lexical, semantic, entityHits},
 		[]float64{e.cfg.BM25Weight, e.cfg.VectorWeight, 0.55})
-	if fused == nil {
+	if len(fused) == 0 {
+		if q.RequireMatch {
+			return nil, nil
+		}
 		return e.Recent(ctx, q.K)
 	}
 	cand := fused[:min(len(fused), 80)]
@@ -658,9 +700,6 @@ func (e *Engine) Retrieve(ctx context.Context, q Query) ([]*Memory, error) {
 	// 5) 图扩散：命中的实体带出邻居
 	if !e.cfg.DisableGraphSpread {
 		cand = e.spread(ctx, text, cand)
-	}
-	if len(cand) == 0 {
-		return e.Recent(ctx, q.K)
 	}
 
 	// 6) 多信号加权
@@ -960,7 +999,7 @@ func (e *Engine) List(ctx context.Context, kinds []Kind, includeArchived bool, l
 	q := `SELECT
 		id, kind, content, summary, importance, emotional, access_count, pinned, archived,
 		source, session_id, subject, entities, created_at, updated_at, last_access
-		FROM memories ` + where + ` ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+		FROM memories ` + where + ` ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`
 	listArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := e.db.SQL().QueryContext(ctx, q, listArgs...)
 	if err != nil {
@@ -972,37 +1011,46 @@ func (e *Engine) List(ctx context.Context, kinds []Kind, includeArchived bool, l
 }
 
 func (e *Engine) Update(ctx context.Context, m *Memory) error {
-	_, err := e.db.SQL().ExecContext(ctx, `
-		UPDATE memories SET content = ?, summary = ?, importance = ?, pinned = ?,
-		archived = ?, kind = ?, entities = ?, updated_at = ? WHERE id = ?`,
-		m.Content, m.Summary, m.Importance, boolInt(m.Pinned), boolInt(m.Archived),
-		string(m.Kind), mustJSON(m.Entities), store.Now(), m.ID)
+	// 置顶、归档和恢复不必重新调用向量服务。旧备份可能没有向量。
+	var content string
+	var embedding []byte
+	err := e.db.SQL().QueryRowContext(ctx, `SELECT content, embedding FROM memories WHERE id = ?`, m.ID).Scan(&content, &embedding)
 	if err != nil {
 		return err
 	}
-	e.mu.Lock()
-	if m.Archived {
-		e.bm25.Remove(m.ID)
-		delete(e.vec, m.ID)
-	} else {
-		e.bm25.Upsert(m.ID, m.Content+" "+m.Summary)
-		if v := e.embedOne(ctx, m.Content); len(v) > 0 {
-			e.vec[m.ID] = v
-			_, _ = e.db.SQL().ExecContext(ctx, `UPDATE memories SET embedding = ? WHERE id = ?`,
-				store.EncodeVector(v), m.ID)
-		}
+	if content != m.Content || (!m.Archived && len(embedding) == 0) {
+		embedding = store.EncodeVector(e.embedOne(ctx, m.Content))
 	}
-	e.mu.Unlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := store.Now()
+	result, err := e.db.SQL().ExecContext(ctx, `
+		UPDATE memories SET content = ?, summary = ?, importance = ?, pinned = ?,
+		archived = ?, kind = ?, entities = ?, embedding = ?, updated_at = ? WHERE id = ? AND content = ?`,
+		m.Content, m.Summary, m.Importance, boolInt(m.Pinned), boolInt(m.Archived),
+		string(m.Kind), mustJSON(m.Entities), embedding, now, m.ID, content)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("记忆已变更，请刷新后重试")
+	}
+	m.UpdatedAt = now
+	e.unindexLocked(m.ID)
+	if !m.Archived {
+		e.indexLocked(m, store.DecodeVector(embedding))
+	}
 	return nil
 }
 
 func (e *Engine) Delete(ctx context.Context, id string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	_, err := e.db.SQL().ExecContext(ctx, `DELETE FROM memories WHERE id = ?`, id)
 	if err == nil {
-		e.mu.Lock()
-		e.bm25.Remove(id)
-		delete(e.vec, id)
-		e.mu.Unlock()
+		e.unindexLocked(id)
 		_, _ = e.db.SQL().ExecContext(ctx, `DELETE FROM memory_links WHERE a = ? OR b = ?`, id, id)
 	}
 	return err

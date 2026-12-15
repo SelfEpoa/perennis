@@ -4,6 +4,7 @@ import {
   Empty,
   Input,
   Modal,
+  Pagination,
   Form,
   Slider,
   Switch,
@@ -42,15 +43,17 @@ interface Props {
 }
 
 const KINDS = ['episodic', 'semantic', 'procedural', 'reflection', 'identity', 'goal']
+const PAGE_SIZE = 50
 
 export default function MemoryPanel({ stats, onStatsChange }: Props) {
   const [tab, setTab] = useState('all')
   const [items, setItems] = useState<Memory[]>([])
   const [total, setTotal] = useState(0)
+  const [page, setPage] = useState(1)
+  const [revision, setRevision] = useState(0)
   const [loading, setLoading] = useState(false)
   const [query, setQuery] = useState('')
-  const [searching, setSearching] = useState(false)
-  const [searchResults, setSearchResults] = useState<Memory[] | null>(null)
+  const [submittedQuery, setSubmittedQuery] = useState('')
   const [showArchived, setShowArchived] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [decay, setDecay] = useState<{ points: DecayPoint[]; will_archive: number } | null>(null)
@@ -59,40 +62,42 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
   const importRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, showArchived])
-
-  async function load() {
+    if (tab === 'graph' || tab === 'decay') return
+    let cancelled = false
+    const kind = KINDS.includes(tab) ? tab : undefined
     setLoading(true)
-    try {
-      const kind = KINDS.includes(tab) ? tab : undefined
-      const res = await api.listMemories({ kind, archived: showArchived, limit: 200 })
-      setItems(res.items || [])
-      setTotal(res.total || 0)
-      setSearchResults(null)
-    } catch (e) {
+    const request = submittedQuery
+      ? api.searchMemories(submittedQuery, 20, kind).then(items => ({ items, total: items.length }))
+      : api.listMemories({ kind, archived: showArchived, limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE })
+    request.then(res => {
+      if (cancelled) return
+      if (!submittedQuery && page > 1 && !res.items.length) {
+        setPage(Math.max(1, Math.ceil(res.total / PAGE_SIZE)))
+        return
+      }
+      setItems(res.items)
+      setTotal(res.total)
+    }).catch(e => {
+      if (cancelled) return
+      setItems([])
+      setTotal(0)
       message.error(String(e))
-    } finally {
-      setLoading(false)
-    }
+    }).finally(() => {
+      if (!cancelled) setLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [tab, showArchived, page, revision, submittedQuery])
+
+  function load() {
+    setRevision(value => value + 1)
   }
 
-  async function search() {
-    const q = query.trim()
-    if (!q) {
-      setSearchResults(null)
-      return
-    }
-    setSearching(true)
-    try {
-      const res = await api.searchMemories(q, 20)
-      setSearchResults(res || [])
-    } catch (e) {
-      message.error(String(e))
-    } finally {
-      setSearching(false)
-    }
+  function search(text: string) {
+    if (tab === 'graph' || tab === 'decay') setTab('all')
+    setQuery(text)
+    setSubmittedQuery(text.trim())
+    setPage(1)
+    load()
   }
 
   async function togglePin(m: Memory) {
@@ -107,10 +112,15 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
     onStatsChange()
   }
 
-  async function archive(m: Memory) {
-    await api.updateMemory(m.id, { archived: true })
-    load()
-    onStatsChange()
+  async function toggleArchive(m: Memory) {
+    try {
+      await api.updateMemory(m.id, { archived: !m.archived })
+      message.success(m.archived ? '已恢复记忆' : '已归档，可在“含已归档”中恢复')
+      load()
+      onStatsChange()
+    } catch (e) {
+      message.error(String(e))
+    }
   }
 
   async function doConsolidate() {
@@ -129,8 +139,6 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
       setConsolidating(false)
     }
   }
-
-  const shown = searchResults ?? items
 
   return (
     <div className="panel">
@@ -176,14 +184,14 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
           <Input
             className="mem-search"
             prefix={<SearchOutlined style={{ color: 'var(--text-3)' }} />}
-            placeholder="按语义检索记忆，例如「他喝咖啡的习惯」"
+            placeholder="检索活跃记忆，例如「他喝咖啡的习惯」"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onPressEnter={search}
+            onPressEnter={() => search(query)}
             allowClear
-            onClear={() => setSearchResults(null)}
+            onClear={() => search('')}
           />
-          <Button onClick={search} loading={searching}>
+          <Button onClick={() => search(query)} loading={loading && !!submittedQuery}>
             检索
           </Button>
           <div className="mem-toolbar-gap" />
@@ -240,11 +248,7 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
             <Button
               size="small"
               icon={<SearchOutlined />}
-              onClick={async () => {
-                const q = query.trim() || '用户'
-                setQuery(q)
-                await search()
-              }}
+              onClick={() => search(query.trim() || '用户')}
             >
               体检
             </Button>
@@ -274,7 +278,7 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
           />
         </div>
 
-        {searchResults !== null && (
+        {submittedQuery && (
           <div
             style={{
               marginBottom: 12,
@@ -285,9 +289,9 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
             }}
           >
             <span>
-              检索「{query}」→ {searchResults.length} 条结果（按 relevance × importance × recency 排序）
+              检索活跃记忆「{submittedQuery}」{loading ? '…' : ` · ${items.length} 条结果`}
             </span>
-            <a style={{ fontSize: 12 }} onClick={() => setSearchResults(null)}>
+            <a style={{ fontSize: 12 }} onClick={() => search('')}>
               清除
             </a>
           </div>
@@ -295,21 +299,29 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
 
         <Tabs
           activeKey={tab}
-          onChange={setTab}
+          onChange={key => {
+            setTab(key)
+            setPage(1)
+            if (key === 'graph' || key === 'decay') setSubmittedQuery('')
+          }}
           size="small"
           items={[
-            { key: 'all', label: `全部 ${tab === 'all' ? total : ''}` },
+            { key: 'all', label: `全部 ${tab === 'all' && !submittedQuery ? total : ''}` },
             ...KINDS.map((k) => ({ key: k, label: KIND_LABEL[k] })),
             { key: 'graph', label: '关联图' },
             { key: 'decay', label: '遗忘曲线' },
           ]}
           tabBarExtraContent={
-            <span className="tabs-extra" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
+            tab !== 'graph' && tab !== 'decay' && <span className="tabs-extra" style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
               <span className="tabs-extra-label">含已归档</span>
               <Switch
                 size="small"
-                checked={showArchived}
-                onChange={setShowArchived}
+                aria-label="含已归档"
+                checked={showArchived && !submittedQuery}
+                onChange={checked => {
+                  setShowArchived(checked)
+                  search('')
+                }}
                 style={{ marginLeft: 6 }}
               />
             </span>
@@ -324,10 +336,10 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
           <div style={{ padding: 50, textAlign: 'center' }}>
             <Spin />
           </div>
-        ) : shown.length === 0 ? (
+        ) : items.length === 0 ? (
           <Empty
             description={
-              searchResults !== null
+              submittedQuery
                 ? '没有检索到相关记忆'
                 : '还没有记忆。多聊几次，它会自己记住重要的事。'
             }
@@ -335,7 +347,17 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
           />
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {shown.map((m) => (
+            {total > PAGE_SIZE && !submittedQuery && (
+              <Pagination
+                size="small"
+                current={page}
+                pageSize={PAGE_SIZE}
+                total={total}
+                showSizeChanger={false}
+                onChange={setPage}
+              />
+            )}
+            {items.map((m) => (
               <div className="mem-card" key={m.id}>
                 <div className="mem-head">
                   <span className={`kind-tag kind-${m.kind}`}>{KIND_LABEL[m.kind] || m.kind}</span>
@@ -360,18 +382,16 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
                       style={{ color: m.pinned ? '#4da3ff' : 'var(--text-3)' }}
                     />
                   </Tooltip>
-                  {!m.archived && (
-                    <Tooltip title="归档（软删除）">
-                      <Button
-                        type="text"
-                        size="small"
-                        onClick={() => archive(m)}
-                        style={{ color: 'var(--text-3)' }}
-                      >
-                        归档
-                      </Button>
-                    </Tooltip>
-                  )}
+                  <Tooltip title={m.archived ? '恢复后可在对话中再次想起' : '归档后可随时恢复'}>
+                    <Button
+                      type="text"
+                      size="small"
+                      onClick={() => toggleArchive(m)}
+                      style={{ color: m.archived ? 'var(--accent)' : 'var(--text-3)' }}
+                    >
+                      {m.archived ? '恢复' : '归档'}
+                    </Button>
+                  </Tooltip>
                   <Popconfirm title="彻底删除这条记忆？" onConfirm={() => remove(m)}>
                     <Button
                       type="text"

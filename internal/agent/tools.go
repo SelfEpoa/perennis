@@ -77,7 +77,7 @@ func BuildTools(d ToolDeps, toolsCfg config.ToolsConfig, modalities []string) []
 				if a.K <= 0 {
 					a.K = 6
 				}
-				mems, err := d.Mem.Retrieve(ctx, memory.Query{Text: a.Query, K: a.K, Touch: true})
+				mems, err := d.Mem.Retrieve(ctx, memory.Query{Text: a.Query, K: a.K, Touch: true, RequireMatch: true})
 				if err != nil {
 					return "", err
 				}
@@ -86,8 +86,8 @@ func BuildTools(d ToolDeps, toolsCfg config.ToolsConfig, modalities []string) []
 				}
 				var sb strings.Builder
 				for _, m := range mems {
-					sb.WriteString(fmt.Sprintf("- [%s | 重要度%.2f | %s] %s\n",
-						m.Kind, m.Importance, time.Unix(m.CreatedAt, 0).Format("2006-01-02"), m.Content))
+					fmt.Fprintf(&sb, "- [id=%s | %s | 重要度%.2f | %s] %s\n",
+						m.ID, m.Kind, m.Importance, time.Unix(m.CreatedAt, 0).Format("2006-01-02"), m.Content)
 				}
 				return sb.String(), nil
 			},
@@ -133,12 +133,12 @@ func BuildTools(d ToolDeps, toolsCfg config.ToolsConfig, modalities []string) []
 		{
 			Def: llm.Tool{
 				Name:        "forget",
-				Description: "归档一条已经过时或错误的记忆（软删除，可恢复）。参数是记忆的 id 或一句能唯一定位它的描述。",
+				Description: "归档一条已经过时或错误的记忆（可恢复）。传入 recall 返回的 id，或能唯一匹配一条记忆的原文片段。",
 				Schema: schema(map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"id":    map[string]any{"type": "string", "description": "记忆 id；若不确定，用 query 检索"},
-						"query": map[string]any{"type": "string", "description": "用描述定位要遗忘的记忆"},
+						"query": map[string]any{"type": "string", "description": "记忆原文中的唯一片段，不确定时先用 recall 查询 id"},
 					},
 				}),
 			},
@@ -150,30 +150,12 @@ func BuildTools(d ToolDeps, toolsCfg config.ToolsConfig, modalities []string) []
 				if err := json.Unmarshal(args, &a); err != nil {
 					return "", fmt.Errorf("参数解析失败: %w", err)
 				}
-				id := a.ID
-				if id == "" && a.Query != "" {
-					mems, err := d.Mem.Retrieve(ctx, memory.Query{Text: a.Query, K: 1})
-					if err != nil {
-						return "", err
-					}
-					if len(mems) == 0 {
-						return "没有找到匹配的记忆。", nil
-					}
-					id = mems[0].ID
-				}
-				if id == "" {
-					return "", fmt.Errorf("需要 id 或 query")
-				}
-				m, err := d.Mem.Get(ctx, id)
-				if err != nil || m == nil {
-					return "找不到这条记忆。", nil
-				}
-				if m.Pinned {
-					return "这条记忆被置顶了，不能自动遗忘。", nil
-				}
-				m.Archived = true
-				if err := d.Mem.Update(ctx, m); err != nil {
+				m, err := d.Mem.ArchiveMatch(ctx, a.ID, a.Query)
+				if err != nil {
 					return "", err
+				}
+				if m == nil {
+					return "没有找到匹配的活跃记忆。可用 recall 检索并核对 id。", nil
 				}
 				return "已归档：" + m.Content, nil
 			},

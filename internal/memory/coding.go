@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jarvis-agent/jarvis/internal/llm"
 	"github.com/jarvis-agent/jarvis/internal/store"
 )
@@ -266,17 +268,68 @@ func (e *Engine) Retention(m *Memory, now time.Time) float64 {
 	return math.Exp(-days / stability)
 }
 
+// ArchiveMatch 只按明确的 id 或唯一的原文片段归档。语义检索允许联想和补位，
+// 不能把排名第一的候选直接当作用户想要遗忘的记忆。
+func (e *Engine) ArchiveMatch(ctx context.Context, id, query string) (*Memory, error) {
+	id, query = strings.TrimSpace(id), strings.TrimSpace(query)
+	if id == "" && query == "" {
+		return nil, fmt.Errorf("需要记忆 id 或非空的原文片段")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if id == "" {
+		var matches int
+		err := e.db.SQL().QueryRowContext(ctx, `
+			SELECT COUNT(*), COALESCE(MIN(id), '') FROM (
+				SELECT id FROM memories WHERE archived = 0 AND instr(lower(content), lower(?)) > 0 LIMIT 2
+			)`, query).Scan(&matches, &id)
+		if err != nil || matches == 0 {
+			return nil, err
+		}
+		if matches > 1 {
+			return nil, fmt.Errorf("匹配到多条记忆，请用 recall 确认要归档的 id")
+		}
+	}
+	m, err := e.Get(ctx, id)
+	if err != nil || m == nil || m.Archived {
+		return nil, err
+	}
+	if m.Pinned {
+		return nil, fmt.Errorf("置顶记忆不能自动归档")
+	}
+	ok, err := e.archiveLocked(ctx, m.ID)
+	if err != nil || !ok {
+		return nil, err
+	}
+	m.Archived = true
+	return m, nil
+}
+
+// 自动归档只在数据库确实更新一行后移除索引，置顶和重复请求都不改动索引。
+func (e *Engine) archiveLocked(ctx context.Context, id string) (bool, error) {
+	result, err := e.db.SQL().ExecContext(ctx,
+		`UPDATE memories SET archived = 1 WHERE id = ? AND archived = 0 AND pinned = 0`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	e.unindexLocked(id)
+	return true, nil
+}
+
 // Forget 归档低保留率记忆并返回归档数量。
 func (e *Engine) Forget(ctx context.Context) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	rows, err := e.db.SQL().QueryContext(ctx,
 		`SELECT id, importance, emotional, access_count, pinned, updated_at FROM memories WHERE archived = 0`)
 	if err != nil {
 		return 0, err
 	}
-	type cand struct {
-		id  string
-		att Memory
-	}
+	defer rows.Close()
 	var toArchive []string
 	now := time.Now()
 	for rows.Next() {
@@ -286,7 +339,7 @@ func (e *Engine) Forget(ctx context.Context) (int, error) {
 			pinned int
 		)
 		if err := rows.Scan(&id, &m.Importance, &m.Emotional, &m.AccessCount, &pinned, &m.UpdatedAt); err != nil {
-			continue
+			return 0, err
 		}
 		m.Pinned = pinned != 0
 		if m.Pinned {
@@ -296,18 +349,20 @@ func (e *Engine) Forget(ctx context.Context) (int, error) {
 			toArchive = append(toArchive, id)
 		}
 	}
-	rows.Close()
-	if len(toArchive) == 0 {
-		return 0, nil
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
+	archived := 0
 	for _, id := range toArchive {
-		_, _ = e.db.SQL().ExecContext(ctx, `UPDATE memories SET archived = 1 WHERE id = ?`, id)
-		e.mu.Lock()
-		e.bm25.Remove(id)
-		delete(e.vec, id)
-		e.mu.Unlock()
+		ok, err := e.archiveLocked(ctx, id)
+		if err != nil {
+			return archived, err
+		}
+		if ok {
+			archived++
+		}
 	}
-	return len(toArchive), nil
+	return archived, nil
 }
 
 // DecayReport 描述当前记忆的留存分布，供 UI 展示"遗忘曲线"。
@@ -394,6 +449,7 @@ const consolidatePrompt = `你正在执行记忆巩固（类似人类睡眠时�
 2. 找出**语义重复**的记忆组，给出可合并的 id 组（每组 2~4 个，保留组内第一条）。
 3. 找出**已过期 / 已被推翻 / 毫无价值**的记忆 id，建议遗忘。
 4. 写一句对当前关系状态的总结。
+只使用下方列出的 id，置顶记忆不参与合并或遗忘，每个 id 最多使用一次。
 
 只输出 JSON：
 {"reflections":[{"content":"...","importance":0.8}],"merge_ids":[["id1","id2"]],"forget_ids":["id3"],"summary":"..."}`
@@ -407,8 +463,12 @@ func (e *Engine) Consolidate(ctx context.Context, fast llm.Client, persona, rela
 		return &ConsolidateResult{}, nil
 	}
 	var sb strings.Builder
+	eligible := make(map[string]*Memory, len(recent))
 	for _, m := range recent {
-		fmt.Fprintf(&sb, "- [%s] id=%s imp=%.2f %s\n", m.Kind, m.ID, m.Importance, m.Content)
+		if !m.Pinned {
+			eligible[m.ID] = m
+		}
+		fmt.Fprintf(&sb, "- [%s] id=%s pinned=%t imp=%.2f %s\n", m.Kind, m.ID, m.Pinned, m.Importance, m.Content)
 	}
 	user := fmt.Sprintf("人格：%s\n关系状态：%s\n\n最近的记忆：\n%s", persona, relation, sb.String())
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -438,48 +498,100 @@ func (e *Engine) Consolidate(ctx context.Context, fast llm.Client, persona, rela
 		})
 	}
 
-	// 合并：把组内后续内容并入第一条，其余归档。
+	// 模型只可操作本轮见过的非置顶记忆。忽略重复、冲突及未提供的 id。
 	for _, group := range res.MergeIDs {
-		if len(group) < 2 {
+		if len(group) < 2 || len(group) > 4 || len(dedupe(group)) != len(group) {
 			continue
 		}
-		keep, err := e.Get(ctx, group[0])
-		if err != nil || keep == nil {
+		var members []*Memory
+		for _, id := range group {
+			if m := eligible[id]; m != nil {
+				members = append(members, m)
+			}
+		}
+		if len(members) != len(group) {
 			continue
 		}
-		var extra []string
-		for _, id := range group[1:] {
-			if id == group[0] {
-				continue
-			}
-			other, err := e.Get(ctx, id)
-			if err != nil || other == nil {
-				continue
-			}
-			if !strings.Contains(keep.Content, other.Content) {
-				extra = append(extra, other.Content)
-			}
-			_, _ = e.db.SQL().ExecContext(ctx, `UPDATE memories SET archived = 1 WHERE id = ?`, id)
-			e.mu.Lock()
-			e.bm25.Remove(id)
-			delete(e.vec, id)
-			e.mu.Unlock()
+		if err := e.mergeMemories(ctx, members); err != nil {
+			return nil, err
 		}
-		if len(extra) > 0 {
-			keep.Content = keep.Content + "；" + strings.Join(extra, "；")
-			keep.Importance = math.Min(1, keep.Importance+0.05)
-			_ = e.Update(ctx, keep)
+		for _, id := range group {
+			delete(eligible, id)
 		}
 	}
 
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for _, id := range res.ForgetIDs {
-		_, _ = e.db.SQL().ExecContext(ctx, `UPDATE memories SET archived = 1 WHERE id = ? AND pinned = 0`, id)
-		e.mu.Lock()
-		e.bm25.Remove(id)
-		delete(e.vec, id)
-		e.mu.Unlock()
+		before := eligible[id]
+		if before == nil {
+			continue
+		}
+		m, err := e.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if m == nil || m.UpdatedAt != before.UpdatedAt || m.Content != before.Content {
+			continue
+		}
+		if _, err := e.archiveLocked(ctx, id); err != nil {
+			return nil, err
+		}
 	}
 	return res, nil
+}
+
+// 生成向量期间允许用户编辑记忆。任一成员已变更时，放弃整组合并。
+func (e *Engine) mergeMemories(ctx context.Context, members []*Memory) error {
+	keep := *members[0]
+	entities := slices.Clone(keep.Entities)
+	for _, m := range members[1:] {
+		if !strings.Contains(keep.Content, m.Content) {
+			keep.Content += "；" + m.Content
+		}
+		entities = append(entities, m.Entities...)
+	}
+	keep.Entities = dedupe(entities)
+	if keep.Content != members[0].Content {
+		keep.Importance = math.Min(1, keep.Importance+0.05)
+	}
+	vec := e.embedOne(ctx, keep.Content)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	tx, err := e.db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, m := range members {
+		var ok bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+			SELECT 1 FROM memories WHERE id = ? AND archived = 0 AND pinned = 0
+			AND updated_at = ? AND content = ? AND importance = ?
+		)`, m.ID, m.UpdatedAt, m.Content, m.Importance).Scan(&ok)
+		if err != nil || !ok {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE memories SET content = ?, importance = ?,
+		entities = ?, embedding = ?, updated_at = ? WHERE id = ?`,
+		keep.Content, keep.Importance, mustJSON(keep.Entities), store.EncodeVector(vec), store.Now(), keep.ID); err != nil {
+		return err
+	}
+	for _, other := range members[1:] {
+		if _, err = tx.ExecContext(ctx, `UPDATE memories SET archived = 1 WHERE id = ?`, other.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, m := range members {
+		e.unindexLocked(m.ID)
+	}
+	e.indexLocked(&keep, vec)
+	return nil
 }
 
 func (h *HashEmbedder) embedAll(texts []string) [][]float32 {
@@ -578,24 +690,32 @@ func (e *Engine) Export(ctx context.Context) ([]map[string]any, error) {
 func (e *Engine) Import(ctx context.Context, items []map[string]any) (int, error) {
 	n := 0
 	for _, it := range items {
-		content, _ := it["content"].(string)
-		if content == "" {
+		// 同时支持 Export 返回的 []string 和 HTTP 解码得到的 []any。
+		var m Memory
+		data, err := json.Marshal(it)
+		if err != nil {
+			return n, err
+		}
+		if err := json.Unmarshal(data, &m); err != nil || strings.TrimSpace(m.Content) == "" {
 			continue
 		}
-		kind := Kind(fmt.Sprint(it["kind"]))
-		if !kind.Valid() {
-			kind = KindSemantic
+		if !m.Kind.Valid() {
+			m.Kind = KindSemantic
 		}
-		imp, _ := it["importance"].(float64)
-		pinned, _ := it["pinned"].(bool)
-		if _, err := e.Remember(ctx, RememberInput{
-			Kind: kind, Content: content, Importance: imp,
-			Subject: fmt.Sprint(it["subject"]), Source: "import", Pinned: pinned,
-		}); err == nil {
+		if uuid.Validate(m.ID) != nil {
+			m.ID = ""
+		}
+		restored, err := e.Remember(ctx, RememberInput{
+			Kind: m.Kind, Content: m.Content, Summary: m.Summary, Importance: m.Importance,
+			Subject: m.Subject, Source: "import", Pinned: m.Pinned, archived: m.Archived,
+			Emotional: m.Emotional, Entities: m.Entities, backupID: m.ID, createdAt: m.CreatedAt,
+		})
+		if err != nil {
+			return n, err
+		}
+		if restored != nil {
 			n++
 		}
 	}
 	return n, nil
 }
-
-var _ = json.Marshal

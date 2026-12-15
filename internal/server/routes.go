@@ -856,7 +856,11 @@ func (s *Server) searchMemories(w http.ResponseWriter, r *http.Request) {
 	if k <= 0 {
 		k = 12
 	}
-	list, err := s.mem.Retrieve(r.Context(), memory.Query{Text: q, K: k, Touch: false})
+	query := memory.Query{Text: q, K: k, RequireMatch: true}
+	if kind := memory.Kind(r.URL.Query().Get("kind")); kind.Valid() {
+		query.Kinds = []memory.Kind{kind}
+	}
+	list, err := s.mem.Retrieve(r.Context(), query)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
