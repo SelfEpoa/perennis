@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -233,7 +234,7 @@ func resolve(env probeEnv, id string) (string, error) {
 		// lookPath 命中的可能是没有可执行位的文件，也可能 PATH 很短（GUI / systemd
 		// 启动的进程常见），所以固定目录再兜一遍。
 		for _, dir := range []string{"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/sbin"} {
-			p := filepath.Join(dir, id)
+			p := path.Join(dir, id)
 			if env.isExec(p) {
 				return p, nil
 			}

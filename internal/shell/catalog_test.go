@@ -364,7 +364,7 @@ func TestUnixPrefersAsh(t *testing.T) {
 	}
 }
 
-// TestResolveRejectsNonExecutable 0644 的脚本/文本文件不能当 shell。
+// Unix 检查权限位，Windows 检查可执行文件的扩展名。
 func TestResolveRejectsNonExecutable(t *testing.T) {
 	dir := t.TempDir()
 	plain := filepath.Join(dir, "bash")
@@ -373,6 +373,16 @@ func TestResolveRejectsNonExecutable(t *testing.T) {
 	}
 	if isExecutable(plain) {
 		t.Fatal("0644 的文件不应被当成可执行")
+	}
+	if runtime.GOOS == "windows" {
+		exe := plain + ".EXE"
+		if err := os.Rename(plain, exe); err != nil {
+			t.Fatal(err)
+		}
+		if !isExecutable(exe) {
+			t.Fatal("Windows 应识别大小写不同的 .exe 扩展名")
+		}
+		return
 	}
 	if err := os.Chmod(plain, 0o755); err != nil {
 		t.Fatal(err)
