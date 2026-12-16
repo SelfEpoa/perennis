@@ -121,6 +121,11 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWithEmbedder(t, nil)
+}
+
+func newHarnessWithEmbedder(t *testing.T, embedder llm.Embedder) *harness {
+	t.Helper()
 	mock := &mockServer{calls: map[string]int{}}
 	llmSrv := httptest.NewServer(mock.handle())
 	t.Cleanup(llmSrv.Close)
@@ -132,7 +137,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	mem, err := memory.NewEngine(db, nil, memory.Config{MaxCore: 10})
+	mem, err := memory.NewEngine(db, embedder, memory.Config{MaxCore: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,6 +430,102 @@ func TestEndToEndConversationAndMemory(t *testing.T) {
 	h.post(t, "/api/memories/import", exported, &imported)
 	if imported.Imported == 0 {
 		t.Log("导入可能因去重全部合并（可接受）")
+	}
+}
+
+type blockingEmbedder struct {
+	llm.Embedder
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 1 && texts[0] == "更正后的记录" {
+		select {
+		case b.started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return b.Embedder.Embed(ctx, texts)
+}
+
+func TestMemoryEditPreservesConcurrentArchive(t *testing.T) {
+	embedder := &blockingEmbedder{
+		Embedder: memory.NewHashEmbedder(384), started: make(chan struct{}, 1), release: make(chan struct{}),
+	}
+	h := newHarnessWithEmbedder(t, embedder)
+	release := sync.OnceFunc(func() { close(embedder.release) })
+	defer release()
+	var item memory.Memory
+	h.post(t, "/api/memories", map[string]string{"content": "原始记录"}, &item)
+	client := &http.Client{Timeout: 5 * time.Second}
+	patch := func(body string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPatch, h.base+"/api/memories/"+item.ID, strings.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		return client.Do(req)
+	}
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := patch(`{"content":"更正后的记录"}`)
+		done <- result{resp, err}
+	}()
+	select {
+	case <-embedder.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("修改内容的请求没有开始生成向量")
+	}
+	resp, err := patch(`{"archived":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("归档失败: %d", resp.StatusCode)
+	}
+	release()
+	edit := <-done
+	if edit.err != nil {
+		t.Fatal(edit.err)
+	}
+	defer edit.resp.Body.Close()
+	got, err := h.mem.Get(context.Background(), item.ID)
+	if edit.resp.StatusCode != http.StatusOK || err != nil || got == nil || !got.Archived || got.Content != "更正后的记录" {
+		t.Fatalf("应同时保留归档和修改后的内容: %d, %+v, %v", edit.resp.StatusCode, got, err)
+	}
+	if h.mem.StatsCount() != 0 {
+		t.Fatal("已归档的记录不应在活跃索引中")
+	}
+	resp, err = patch(`{"archived":false}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	matches, err := h.mem.Retrieve(context.Background(), memory.Query{
+		Text: "更正后的记录", RequireMatch: true,
+	})
+	if resp.StatusCode != http.StatusOK || err != nil || len(matches) != 1 || matches[0].ID != item.ID {
+		t.Fatalf("恢复后应能搜到更正的内容: %d, %+v, %v", resp.StatusCode, matches, err)
+	}
+}
+
+func TestManualMemoryPreservesKindAndPin(t *testing.T) {
+	h := newHarness(t)
+	var fact, goal memory.Memory
+	h.post(t, "/api/memories", map[string]any{"content": "周末练习吉他", "kind": "semantic"}, &fact)
+	h.post(t, "/api/memories", map[string]any{"content": fact.Content, "kind": "goal", "pinned": true}, &goal)
+	if goal.ID == fact.ID || goal.Kind != memory.KindGoal || !goal.Pinned {
+		t.Fatalf("手动添加应保留所选分类和置顶状态: %+v", goal)
 	}
 }
 

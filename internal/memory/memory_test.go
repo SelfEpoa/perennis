@@ -118,6 +118,25 @@ func TestRememberAndRetrieve(t *testing.T) {
 	}
 }
 
+func TestRetrieveFallbackRespectsKind(t *testing.T) {
+	e := newTestEngine(t)
+	ctx := context.Background()
+	_, err := e.Remember(ctx, RememberInput{Content: "喝黑咖啡", Kind: KindSemantic, Pinned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal, err := e.Remember(ctx, RememberInput{Content: "学习摄影", Kind: KindGoal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"", "zzunrelated", "黑咖啡"} {
+		got, err := e.Retrieve(ctx, Query{Text: query, K: 1, Kinds: []Kind{KindGoal}})
+		if err != nil || len(got) != 1 || got[0].ID != goal.ID {
+			t.Fatalf("检索 %q 应只返回目标类记忆: %+v, %v", query, got, err)
+		}
+	}
+}
+
 func TestDeduplication(t *testing.T) {
 	e := newTestEngine(t)
 	ctx := context.Background()

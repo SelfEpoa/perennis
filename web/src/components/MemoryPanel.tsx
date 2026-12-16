@@ -101,8 +101,12 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
   }
 
   async function togglePin(m: Memory) {
-    await api.updateMemory(m.id, { pinned: !m.pinned })
-    load()
+    try {
+      await api.updateMemory(m.id, { pinned: !m.pinned })
+      load()
+    } catch (e) {
+      message.error(String(e))
+    }
   }
 
   async function remove(m: Memory) {
@@ -239,7 +243,7 @@ export default function MemoryPanel({ stats, onStatsChange }: Props) {
               导出
             </Button>
           </Tooltip>
-          <Tooltip title="从 JSON 文件导入记忆（自动去重合并）">
+          <Tooltip title="从 JSON 备份导入记忆，跳过已有的记录">
             <Button size="small" icon={<ImportOutlined />} onClick={() => importRef.current?.click()}>
               导入
             </Button>

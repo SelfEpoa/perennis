@@ -794,7 +794,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 	}
 	m, err := s.mem.Remember(r.Context(), memory.RememberInput{
 		Kind: kind, Content: body.Content, Importance: body.Importance,
-		Pinned: body.Pinned, Subject: "user", Source: "manual",
+		Pinned: body.Pinned, Subject: "user", Source: "manual", KeepSeparate: true,
 	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -804,42 +804,22 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
-	m, err := s.mem.Get(r.Context(), r.PathValue("id"))
-	if err != nil || m == nil {
-		writeErr(w, 404, "记忆不存在")
-		return
-	}
-	var body struct {
-		Content    *string  `json:"content"`
-		Importance *float64 `json:"importance"`
-		Pinned     *bool    `json:"pinned"`
-		Archived   *bool    `json:"archived"`
-		Kind       *string  `json:"kind"`
-	}
+	var body memory.MemoryPatch
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if body.Content != nil {
-		m.Content = *body.Content
-	}
-	if body.Importance != nil {
-		m.Importance = *body.Importance
-	}
-	if body.Pinned != nil {
-		m.Pinned = *body.Pinned
-	}
-	if body.Archived != nil {
-		m.Archived = *body.Archived
-	}
-	if body.Kind != nil && memory.Kind(*body.Kind).Valid() {
-		m.Kind = memory.Kind(*body.Kind)
-	}
-	if err := s.mem.Update(r.Context(), m); err != nil {
+	m, err := s.mem.Update(r.Context(), r.PathValue("id"), body)
+	switch {
+	case errors.Is(err, memory.ErrEmptyContent):
+		writeErr(w, 400, err.Error())
+	case err != nil:
 		writeErr(w, 500, err.Error())
-		return
+	case m == nil:
+		writeErr(w, 404, "记忆不存在")
+	default:
+		writeJSON(w, 200, m)
 	}
-	writeJSON(w, 200, m)
 }
 
 func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {

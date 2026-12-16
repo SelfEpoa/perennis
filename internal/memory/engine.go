@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -191,6 +192,8 @@ type RememberInput struct {
 	SessionID  string
 	Entities   []string
 	Pinned     bool
+	// 手动添加时保留用户指定的分类等属性，即使内容与现有记录相同。
+	KeepSeparate bool
 	// JSON 备份可含归档记录。导入时保留标识，重试时跳过已恢复的记录。
 	archived  bool
 	backupID  string
@@ -236,7 +239,7 @@ func (e *Engine) Remember(ctx context.Context, in RememberInput) (*Memory, error
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if id == "" {
+	if id == "" && !in.KeepSeparate {
 		if match := e.nearDuplicateLocked(vec); match != "" {
 			m, err := e.Get(ctx, match)
 			if err != nil {
@@ -246,6 +249,8 @@ func (e *Engine) Remember(ctx context.Context, in RememberInput) (*Memory, error
 				return e.reinforce(ctx, m, content)
 			}
 		}
+	}
+	if id == "" {
 		id = uuid.NewString()
 	}
 
@@ -636,7 +641,7 @@ func (e *Engine) Retrieve(ctx context.Context, q Query) ([]*Memory, error) {
 		if q.RequireMatch {
 			return nil, nil
 		}
-		return e.Recent(ctx, q.K)
+		return e.recentOfKinds(ctx, q.K, q.Kinds)
 	}
 
 	// 1) 词法召回（BM25，带背景字频先验）
@@ -693,7 +698,7 @@ func (e *Engine) Retrieve(ctx context.Context, q Query) ([]*Memory, error) {
 		if q.RequireMatch {
 			return nil, nil
 		}
-		return e.Recent(ctx, q.K)
+		return e.recentOfKinds(ctx, q.K, q.Kinds)
 	}
 	cand := fused[:min(len(fused), 80)]
 
@@ -710,6 +715,9 @@ func (e *Engine) Retrieve(ctx context.Context, q Query) ([]*Memory, error) {
 	mems, err := e.loadMany(ctx, ids, q.Kinds)
 	if err != nil {
 		return nil, err
+	}
+	if len(mems) == 0 && !q.RequireMatch {
+		return e.recentOfKinds(ctx, q.K, q.Kinds)
 	}
 	relScore := map[string]float64{}
 	for _, c := range cand {
@@ -932,11 +940,23 @@ func (e *Engine) spread(ctx context.Context, text string, cand []Scored) []Score
 
 // Recent 返回最近的活跃记忆，用于没有明确查询时构建上下文。
 func (e *Engine) Recent(ctx context.Context, k int) ([]*Memory, error) {
-	rows, err := e.db.SQL().QueryContext(ctx, `SELECT
+	return e.recentOfKinds(ctx, k, nil)
+}
+
+func (e *Engine) recentOfKinds(ctx context.Context, k int, kinds []Kind) ([]*Memory, error) {
+	query := `SELECT
 		id, kind, content, summary, importance, emotional, access_count, pinned, archived,
 		source, session_id, subject, entities, created_at, updated_at, last_access
-		FROM memories WHERE archived = 0
-		ORDER BY pinned DESC, importance DESC, updated_at DESC LIMIT ?`, k)
+		FROM memories WHERE archived = 0`
+	var args []any
+	if len(kinds) > 0 {
+		query += ` AND kind IN (` + placeholders(len(kinds)) + `)`
+		for _, kind := range kinds {
+			args = append(args, string(kind))
+		}
+	}
+	query += ` ORDER BY pinned DESC, importance DESC, updated_at DESC, rowid DESC LIMIT ?`
+	rows, err := e.db.SQL().QueryContext(ctx, query, append(args, k)...)
 	if err != nil {
 		return nil, err
 	}
@@ -1010,39 +1030,92 @@ func (e *Engine) List(ctx context.Context, kinds []Kind, includeArchived bool, l
 	return mems, total, err
 }
 
-func (e *Engine) Update(ctx context.Context, m *Memory) error {
-	// 置顶、归档和恢复不必重新调用向量服务。旧备份可能没有向量。
-	var content string
-	var embedding []byte
-	err := e.db.SQL().QueryRowContext(ctx, `SELECT content, embedding FROM memories WHERE id = ?`, m.ID).Scan(&content, &embedding)
-	if err != nil {
-		return err
+var ErrEmptyContent = errors.New("记忆内容不能为空")
+
+// MemoryPatch 只修改调用者提交的字段。
+type MemoryPatch struct {
+	Content    *string  `json:"content"`
+	Importance *float64 `json:"importance"`
+	Pinned     *bool    `json:"pinned"`
+	Archived   *bool    `json:"archived"`
+	Kind       *Kind    `json:"kind"`
+}
+
+func (e *Engine) Update(ctx context.Context, id string, patch MemoryPatch) (*Memory, error) {
+	if patch.Content != nil {
+		content := strings.TrimSpace(*patch.Content)
+		if content == "" {
+			return nil, ErrEmptyContent
+		}
+		patch.Content = &content
 	}
-	if content != m.Content || (!m.Archived && len(embedding) == 0) {
-		embedding = store.EncodeVector(e.embedOne(ctx, m.Content))
+	var computedFor string
+	var computed []byte
+	for {
+		m, needEmbedding, err := e.applyPatch(ctx, id, patch, computedFor, computed)
+		if !needEmbedding {
+			return m, err
+		}
+		// 网络调用期间可以归档或置顶。返回后用最新记录重新应用提交的字段。
+		computedFor = m.Content
+		computed = store.EncodeVector(e.embedOne(ctx, computedFor))
 	}
+}
+
+// applyPatch 返回待生成向量的内容，或在持锁期间一起更新数据库和索引。
+func (e *Engine) applyPatch(ctx context.Context, id string, patch MemoryPatch, computedFor string, computed []byte) (*Memory, bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	now := store.Now()
-	result, err := e.db.SQL().ExecContext(ctx, `
+	m, err := e.Get(ctx, id)
+	if err != nil || m == nil {
+		return nil, false, err
+	}
+	wasArchived := m.Archived
+	if patch.Pinned != nil {
+		m.Pinned = *patch.Pinned
+	}
+	if patch.Archived != nil {
+		m.Archived = *patch.Archived
+	}
+	if patch.Kind != nil && patch.Kind.Valid() {
+		m.Kind = *patch.Kind
+	}
+	if patch.Importance != nil {
+		m.Importance = *patch.Importance
+	}
+	var embedding []byte
+	changed := patch.Content != nil && *patch.Content != m.Content
+	if changed {
+		m.Content = *patch.Content
+		m.Summary = ""
+		m.Entities = dedupe(ExtractEntities(m.Content))
+	} else if err := e.db.SQL().QueryRowContext(ctx,
+		`SELECT embedding FROM memories WHERE id = ?`, id).Scan(&embedding); err != nil {
+		return nil, false, err
+	}
+	if !m.Archived && len(embedding) == 0 {
+		if computed == nil || computedFor != m.Content {
+			return m, true, nil
+		}
+		embedding = computed
+	}
+	m.UpdatedAt = store.Now()
+	_, err = e.db.SQL().ExecContext(ctx, `
 		UPDATE memories SET content = ?, summary = ?, importance = ?, pinned = ?,
-		archived = ?, kind = ?, entities = ?, embedding = ?, updated_at = ? WHERE id = ? AND content = ?`,
+		archived = ?, kind = ?, entities = ?, embedding = ?, updated_at = ? WHERE id = ?`,
 		m.Content, m.Summary, m.Importance, boolInt(m.Pinned), boolInt(m.Archived),
-		string(m.Kind), mustJSON(m.Entities), embedding, now, m.ID, content)
+		string(m.Kind), mustJSON(m.Entities), embedding, m.UpdatedAt, m.ID)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	if n, err := result.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
-		return fmt.Errorf("记忆已变更，请刷新后重试")
-	}
-	m.UpdatedAt = now
 	e.unindexLocked(m.ID)
 	if !m.Archived {
 		e.indexLocked(m, store.DecodeVector(embedding))
+		if changed || wasArchived {
+			e.ensureEntities(ctx, m.Entities...)
+		}
 	}
-	return nil
+	return m, false, nil
 }
 
 func (e *Engine) Delete(ctx context.Context, id string) error {

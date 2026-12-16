@@ -23,7 +23,7 @@ func TestArchiveRestoreIndexes(t *testing.T) {
 		}
 	}
 	m.Archived = true
-	if err := e.Update(ctx, m); err != nil {
+	if _, err := e.Update(ctx, m.ID, MemoryPatch{Archived: &m.Archived}); err != nil {
 		t.Fatal(err)
 	}
 	check(0)
@@ -33,7 +33,7 @@ func TestArchiveRestoreIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Archived = false
-	if err := e.Update(ctx, m); err != nil {
+	if _, err := e.Update(ctx, m.ID, MemoryPatch{Archived: &m.Archived}); err != nil {
 		t.Fatal(err)
 	}
 	check(1)
@@ -41,6 +41,26 @@ func TestArchiveRestoreIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(0)
+}
+
+func TestEditReplacesDerivedSearchData(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEngine(t)
+	m, err := e.Remember(ctx, RememberInput{Content: "旧内容", Summary: "旧摘要", Entities: []string{"旧项目"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "参加「新项目」的评审"
+	updated, err := e.Update(ctx, m.ID, MemoryPatch{Content: &text})
+	if err != nil || updated == nil {
+		t.Fatalf("修改失败: %v", err)
+	}
+	if updated.Summary != "" || len(e.bm25.Search("旧摘要", 5)) != 0 || len(e.entityCandidates("旧项目")) != 0 {
+		t.Fatalf("旧摘要或实体仍在索引中: %+v", updated)
+	}
+	if hits := e.entityCandidates("新项目"); len(hits) != 1 || hits[0].ID != m.ID {
+		t.Fatalf("应该按新实体找到更新后的记录: %+v", hits)
+	}
 }
 
 func TestArchiveBackupRoundTrip(t *testing.T) {
@@ -53,7 +73,7 @@ func TestArchiveBackupRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Archived = true
-	if err := src.Update(ctx, m); err != nil {
+	if _, err := src.Update(ctx, m.ID, MemoryPatch{Archived: &m.Archived}); err != nil {
 		t.Fatal(err)
 	}
 	backup, err := src.Export(ctx)
@@ -79,7 +99,7 @@ func TestArchiveBackupRoundTrip(t *testing.T) {
 		t.Fatalf("导入后应该只有一条已归档的记忆: %v, %d, %v", got, count, err)
 	}
 	got[0].Archived = false
-	if err := dst.Update(ctx, got[0]); err != nil {
+	if _, err := dst.Update(ctx, got[0].ID, MemoryPatch{Archived: &got[0].Archived}); err != nil {
 		t.Fatal(err)
 	}
 	if got[0].Summary != m.Summary || len(dst.entityCandidates("周末出行")) != 1 || len(dst.vec) != 1 {
@@ -118,19 +138,19 @@ func TestMergeMemoriesAtomic(t *testing.T) {
 		group = append(group, m)
 	}
 	// 模拟用户在模型生成合并计划的过程中置顶了第二条。
-	pinned := *group[1]
-	pinned.Pinned = true
-	if err := e.Update(ctx, &pinned); err != nil {
+	pin := true
+	if _, err := e.Update(ctx, group[1].ID, MemoryPatch{Pinned: &pin}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.mergeMemories(ctx, group); err != nil || e.StatsCount() != 2 {
 		t.Fatalf("不应执行过期的合并计划: %v", err)
 	}
-	pinned.Pinned = false
-	if err := e.Update(ctx, &pinned); err != nil {
+	pin = false
+	current, err := e.Update(ctx, group[1].ID, MemoryPatch{Pinned: &pin})
+	if err != nil {
 		t.Fatal(err)
 	}
-	group[1] = &pinned
+	group[1] = current
 	if _, err := e.db.SQL().Exec(`CREATE TRIGGER fail_archive BEFORE UPDATE OF archived ON memories
 		BEGIN SELECT RAISE(ABORT, 'archive failed'); END`); err != nil {
 		t.Fatal(err)
